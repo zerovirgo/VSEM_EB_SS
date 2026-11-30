@@ -1,0 +1,483 @@
+"""Charge deposition, RIC, Poole-Frenkel, Fowler-Nordheim, SRH trap/detrap, and breakdown physics.
+
+Global unit system:
+- Length: nm, Time: ns, Energy: eV, Potential: V, Electric field: V/nm
+- Carrier densities: nm^-3
+- Conductivity: S/m (converted internally to e / (ns * V * nm) via S_M_TO_GLOBAL)
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+
+import numpy as np
+from numpy.typing import ArrayLike
+
+from vsem_eb_ss.charging.poisson import Grid3D, PoissonSolver3D
+from vsem_eb_ss.core.constants import (
+    E_CHARGE_C,
+    EPSILON_0_E_V_NM,
+    HBAR_J_S,
+    K_B_EV_K,
+    M_E_KG,
+    POOLE_FRENKEL_CONST_EV_SQRT_NM_V,
+    V_PER_NM_TO_V_M,
+)
+from vsem_eb_ss.materials import GeoMaterial, MaterialCategory
+
+# 1 S/m = 1 C/(s*V*m) = (1/e) e / (1e9 ns * V * 1e9 nm) = 1e-18 / e  [e / (ns * V * nm)]
+SIGMA_S_M_TO_GLOBAL: float = 1.0e-18 / E_CHARGE_C
+
+
+def compute_dose_rate_Gy_s(
+    energy_dep_eV: float | np.ndarray,
+    density_g_cm3: float | np.ndarray,
+    volume_nm3: float | np.ndarray,
+    dt_ns: float,
+) -> float | np.ndarray:
+    """Compute ionizing radiation dose rate in Gy/s (J/(kg*s)).
+
+    ``D_dot = (E_dep [eV] * e [J/eV]) / (rho [g/cm^3] * 1e3 [kg/m^3] * V [nm^3] * 1e-27 [m^3/nm^3] * dt [ns] * 1e-9 [s/ns])``
+    """
+    if dt_ns <= 0.0:
+        raise ValueError(f"dt_ns must be > 0, got {dt_ns}")
+    is_scalar = (
+        np.ndim(energy_dep_eV) == 0
+        and np.ndim(density_g_cm3) == 0
+        and np.ndim(volume_nm3) == 0
+    )
+    e_dep = np.maximum(np.asarray(energy_dep_eV, dtype=np.float64), 0.0)
+    rho = np.asarray(density_g_cm3, dtype=np.float64)
+    vol = np.asarray(volume_nm3, dtype=np.float64)
+    denom = rho * vol * float(dt_ns)
+    out = np.zeros_like(e_dep + denom, dtype=np.float64)
+    valid = denom > 0.0
+    # E_J / (m_kg * dt_s) = (e_dep * E_CHARGE_C) / (rho * vol * 1e-24 * dt_ns * 1e-9)
+    out[valid] = (e_dep[valid] * E_CHARGE_C * 1.0e33) / denom[valid]
+    if is_scalar:
+        return float(out)
+    return out
+
+
+def ric_conductivity_S_m(
+    dose_rate_Gy_s: float | np.ndarray,
+    ric_k: float | np.ndarray,
+    ric_delta: float | np.ndarray = 0.85,
+) -> float | np.ndarray:
+    """Radiation-induced conductivity ``sigma_RIC = k_RIC * (dose_rate)^Delta`` in S/m."""
+    is_scalar = (
+        np.ndim(dose_rate_Gy_s) == 0
+        and np.ndim(ric_k) == 0
+        and np.ndim(ric_delta) == 0
+    )
+    dose = np.maximum(np.asarray(dose_rate_Gy_s, dtype=np.float64), 0.0)
+    k = np.maximum(np.asarray(ric_k, dtype=np.float64), 0.0)
+    delta = np.asarray(ric_delta, dtype=np.float64)
+    out = np.where((dose > 0.0) & (k > 0.0), k * np.power(np.where(dose > 0.0, dose, 1.0), delta), 0.0)
+    if is_scalar:
+        return float(out)
+    return out
+
+
+def poole_frenkel_factor(
+    e_field_V_nm: float | np.ndarray,
+    temperature_K: float = 300.0,
+    eps_r_inf: float | np.ndarray = 2.1,
+    max_exponent: float = 40.0,
+) -> float | np.ndarray:
+    """Poole-Frenkel field-enhanced conductivity factor ``exp(beta_PF * sqrt(|E|) / (k_B * T))``."""
+    if temperature_K <= 0.0:
+        raise ValueError(f"temperature_K must be > 0, got {temperature_K}")
+    is_scalar = np.ndim(e_field_V_nm) == 0 and np.ndim(eps_r_inf) == 0
+    e_mag = np.abs(np.asarray(e_field_V_nm, dtype=np.float64))
+    eps_inf = np.asarray(eps_r_inf, dtype=np.float64)
+    if np.any(eps_inf <= 0.0):
+        raise ValueError("eps_r_inf must be > 0")
+    beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / np.sqrt(eps_inf)
+    exponent = np.clip((beta_pf * np.sqrt(e_mag)) / (K_B_EV_K * float(temperature_K)), 0.0, max_exponent)
+    out = np.exp(exponent)
+    if is_scalar:
+        return float(out)
+    return out
+
+
+def fowler_nordheim_current_A_m2(
+    e_field_V_nm: float | np.ndarray,
+    barrier_eV: float = 3.1,
+    effective_mass_ratio: float = 0.5,
+) -> float | np.ndarray:
+    """Fowler-Nordheim quantum tunneling current density ``J_FN = A E^2 exp(-B / E)`` in A/m^2."""
+    if barrier_eV <= 0.0:
+        raise ValueError(f"barrier_eV must be > 0, got {barrier_eV}")
+    if effective_mass_ratio <= 0.0:
+        raise ValueError(f"effective_mass_ratio must be > 0, got {effective_mass_ratio}")
+
+    is_scalar = np.ndim(e_field_V_nm) == 0
+    e_si = np.abs(np.asarray(e_field_V_nm, dtype=np.float64)) * V_PER_NM_TO_V_M
+
+    phi_j = float(barrier_eV) * E_CHARGE_C
+    m_star = float(effective_mass_ratio) * M_E_KG
+    a_fn = (E_CHARGE_C**3) / (16.0 * (math.pi**2) * HBAR_J_S * phi_j * float(effective_mass_ratio))
+    b_fn = (4.0 * math.sqrt(2.0 * m_star) * (phi_j**1.5)) / (3.0 * HBAR_J_S * E_CHARGE_C)
+
+    out = np.zeros_like(e_si, dtype=np.float64)
+    pos = e_si > 1.0e-12
+    if np.any(pos):
+        ratio = b_fn / e_si[pos]
+        # Avoid underflow warnings for huge ratio
+        safe = ratio < 700.0
+        j_pos = np.zeros_like(ratio)
+        j_pos[safe] = a_fn * (e_si[pos][safe] ** 2) * np.exp(-ratio[safe])
+        out[pos] = j_pos
+
+    if is_scalar:
+        return float(out)
+    return out
+
+
+def srh_trap_detrap_step(
+    n_free: float | np.ndarray,
+    n_trapped: float | np.ndarray,
+    trap_density_nm3: float | np.ndarray,
+    capture_rate_nm3_ns: float | np.ndarray,
+    detrapping_rate_ns_inv: float | np.ndarray,
+    dt_ns: float,
+) -> tuple[float | np.ndarray, float | np.ndarray]:
+    """Exact exponential Shockley-Read-Hall trap/detrap update.
+
+    Preserves ``0 <= n_trapped <= trap_density_nm3`` and exact carrier conservation
+    ``n_free_new + n_trapped_new == n_free + n_trapped``.
+    """
+    if dt_ns < 0.0:
+        raise ValueError(f"dt_ns must be >= 0, got {dt_ns}")
+    is_scalar = (
+        np.ndim(n_free) == 0
+        and np.ndim(n_trapped) == 0
+        and np.ndim(trap_density_nm3) == 0
+        and np.ndim(capture_rate_nm3_ns) == 0
+        and np.ndim(detrapping_rate_ns_inv) == 0
+    )
+
+    nf = np.maximum(np.asarray(n_free, dtype=np.float64), 0.0)
+    nt = np.maximum(np.asarray(n_trapped, dtype=np.float64), 0.0)
+    n_cap = np.maximum(np.asarray(trap_density_nm3, dtype=np.float64), 0.0)
+    c_n = np.maximum(np.asarray(capture_rate_nm3_ns, dtype=np.float64), 0.0)
+    e_n = np.maximum(np.asarray(detrapping_rate_ns_inv, dtype=np.float64), 0.0)
+
+    n_tot = nf + nt
+    # Broadcast all arrays to common shape
+    nf, nt, n_cap, c_n, e_n, n_tot = np.broadcast_arrays(nf, nt, n_cap, c_n, e_n, n_tot)
+
+    if dt_ns == 0.0:
+        if is_scalar:
+            return float(nf), float(nt)
+        return nf.copy(), nt.copy()
+
+    avail = np.maximum(n_cap - nt, 0.0)
+    k_c = c_n * avail
+    k_d = e_n
+    k_sum = k_c + k_d
+
+    nt_new = nt.copy()
+    active = k_sum > 0.0
+    if np.any(active):
+        ks = k_sum[active]
+        nt_eq = (k_c[active] / ks) * n_tot[active]
+        decay = np.exp(-np.minimum(ks * float(dt_ns), 700.0))
+        nt_upd = nt_eq + (nt[active] - nt_eq) * decay
+        nt_new[active] = np.clip(nt_upd, 0.0, np.minimum(n_cap[active], n_tot[active]))
+
+    # Also enforce capacity if initial nt exceeded n_cap
+    nt_new = np.clip(nt_new, 0.0, np.minimum(n_cap, n_tot))
+    nf_new = n_tot - nt_new
+
+    if is_scalar:
+        return float(nf_new), float(nt_new)
+    return nf_new, nt_new
+
+
+class ChargeTransportModel:
+    """Self-consistent 3D charge transport & relaxation model on a ``Grid3D``."""
+
+    def __init__(
+        self,
+        grid: Grid3D,
+        material_id_grid: ArrayLike,
+        material_map: Mapping[int, GeoMaterial],
+        capture_rate_nm3_ns: float = 1.0e-2,
+        recombination_rate_nm3_ns: float = 1.0e-3,
+        fn_barrier_eV: float = 3.1,
+    ) -> None:
+        self.grid = grid
+        mid_arr = np.asarray(material_id_grid, dtype=np.int32)
+        if mid_arr.shape != grid.shape:
+            raise ValueError(f"material_id_grid shape {mid_arr.shape} != grid.shape {grid.shape}")
+        self.material_id_grid = mid_arr.copy()
+        self.material_map: dict[int, GeoMaterial] = {int(k): v for k, v in material_map.items()}
+        self.capture_rate_nm3_ns = float(capture_rate_nm3_ns)
+        self.recombination_rate_nm3_ns = float(recombination_rate_nm3_ns)
+        self.fn_barrier_eV = float(fn_barrier_eV)
+
+        shape = grid.shape
+        self.n_free = np.zeros(shape, dtype=np.float64)
+        self.p_free = np.zeros(shape, dtype=np.float64)
+        self.n_trapped = np.zeros(shape, dtype=np.float64)
+        self.p_trapped = np.zeros(shape, dtype=np.float64)
+        self.energy_dep_eV_accum = np.zeros(shape, dtype=np.float64)
+
+        # Precompute per-cell static material properties
+        self._density_g_cm3 = np.zeros(shape, dtype=np.float64)
+        self._trap_density_nm3 = np.zeros(shape, dtype=np.float64)
+        self._eh_pair_energy_eV = np.zeros(shape, dtype=np.float64)
+        self._polaron_trap_frac = np.zeros(shape, dtype=np.float64)
+        self._breakdown_field_V_nm = np.zeros(shape, dtype=np.float64)
+        self._is_insulator = np.zeros(shape, dtype=bool)
+        self._is_vacuum = np.zeros(shape, dtype=bool)
+        self._unique_mids = [int(m) for m in np.unique(self.material_id_grid)]
+
+        for mid in self._unique_mids:
+            mat = self.material_map.get(mid)
+            if mat is None:
+                continue
+            mask = self.material_id_grid == mid
+            self._density_g_cm3[mask] = mat.density_g_cm3
+            self._trap_density_nm3[mask] = mat.trap_density_cm3 * 1.0e-21  # cm^-3 -> nm^-3
+            self._eh_pair_energy_eV[mask] = mat.eh_pair_energy_eV
+            self._breakdown_field_V_nm[mask] = mat.breakdown_field_V_nm
+            self._is_insulator[mask] = mat.category == MaterialCategory.INSULATOR
+            self._is_vacuum[mask] = mat.category == MaterialCategory.VACUUM
+            if mat.category == MaterialCategory.INSULATOR and mat.polaron_C_nm_inv > 0.0:
+                self._polaron_trap_frac[mask] = min(0.5, 1.0 - math.exp(-mat.polaron_C_nm_inv * 0.5))
+
+    def net_charge_density_e_nm3(self) -> np.ndarray:
+        """Return total volumetric charge density ``(p_free + p_trapped) - (n_free + n_trapped)`` in ``e / nm^3``."""
+        return (self.p_free + self.p_trapped) - (self.n_free + self.n_trapped)
+
+    def deposit_at_index(
+        self,
+        ix: int,
+        iy: int,
+        iz: int,
+        charge_e: float,
+        energy_dep_eV: float = 0.0,
+    ) -> None:
+        """Deposit net charge (in elementary charges ``e``) and ionizing energy (eV) into cell ``(ix, iy, iz)``."""
+        inv_vol = 1.0 / self.grid.cell_volume_nm3
+        if charge_e < 0.0:
+            dn = (-charge_e) * inv_vol
+            f_pol = self._polaron_trap_frac[ix, iy, iz]
+            n_cap = self._trap_density_nm3[ix, iy, iz]
+            dn_trap = min(dn * f_pol, max(0.0, n_cap - self.n_trapped[ix, iy, iz]))
+            self.n_trapped[ix, iy, iz] += dn_trap
+            self.n_free[ix, iy, iz] += dn - dn_trap
+        elif charge_e > 0.0:
+            dp = charge_e * inv_vol
+            self.p_free[ix, iy, iz] += dp
+
+        if energy_dep_eV > 0.0:
+            self.energy_dep_eV_accum[ix, iy, iz] += float(energy_dep_eV)
+            eh_e = self._eh_pair_energy_eV[ix, iy, iz]
+            if eh_e > 0.0:
+                n_pairs = (float(energy_dep_eV) / eh_e) * inv_vol
+                self.n_free[ix, iy, iz] += n_pairs
+                self.p_free[ix, iy, iz] += n_pairs
+
+    def compute_conductivity_S_m(
+        self,
+        e_field_mag_V_nm: np.ndarray,
+        dt_ns: float,
+        temperature_K: float = 300.0,
+    ) -> np.ndarray:
+        """Compute total 3D electrical conductivity (S/m): dark + PF + RIC + FN + breakdown."""
+        sigma = np.zeros(self.grid.shape, dtype=np.float64)
+        dose_rate = compute_dose_rate_Gy_s(
+            self.energy_dep_eV_accum,
+            self._density_g_cm3,
+            self.grid.cell_volume_nm3,
+            dt_ns,
+        )
+        assert isinstance(dose_rate, np.ndarray)
+
+        for mid in self._unique_mids:
+            mat = self.material_map.get(mid)
+            if mat is None or mat.category == MaterialCategory.VACUUM:
+                continue
+            mask = self.material_id_grid == mid
+            e_sub = e_field_mag_V_nm[mask]
+            d_sub = dose_rate[mask]
+
+            if mat.category == MaterialCategory.METAL:
+                sigma[mask] = mat.conductivity_S_m(temperature_K=temperature_K)
+                continue
+
+            sigma_ric = ric_conductivity_S_m(d_sub, mat.ric_k, mat.ric_delta)
+
+            if mat.category == MaterialCategory.SEMICONDUCTOR:
+                sigma_int = mat.conductivity_S_m(temperature_K=temperature_K, dose_rate_Gy_s=0.0, e_field_V_nm=0.0)
+                sigma[mask] = sigma_int + sigma_ric
+                continue
+
+            # Insulator: dark * PF + RIC + FN + breakdown
+            sigma_dark = mat.conductivity_S_m(temperature_K=temperature_K, dose_rate_Gy_s=0.0, e_field_V_nm=0.0)
+            if mat.eps_r_inf > 0.0:
+                beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(mat.eps_r_inf)
+                delta_e_pf = np.minimum(mat.trap_energy_eV, beta_pf * np.sqrt(e_sub))
+                pf_exp = np.clip(delta_e_pf / (K_B_EV_K * temperature_K), 0.0, 40.0)
+                f_pf = np.exp(pf_exp)
+            else:
+                f_pf = np.ones_like(e_sub)
+
+            # Fowler-Nordheim tunneling conductivity sigma_FN = J_FN / E_SI
+            j_fn = fowler_nordheim_current_A_m2(
+                e_sub,
+                barrier_eV=self.fn_barrier_eV,
+                effective_mass_ratio=max(mat.m_eff_ratio, 0.1),
+            )
+            e_si = e_sub * V_PER_NM_TO_V_M
+            sigma_fn = np.where(e_si > 1.0e-12, j_fn / np.where(e_si > 1.0e-12, e_si, 1.0), 0.0)
+
+            sigma_bd = np.zeros_like(e_sub)
+            if mat.breakdown_field_V_nm > 0.0:
+                over = e_sub >= mat.breakdown_field_V_nm
+                if np.any(over):
+                    overdrive = np.minimum(10.0, 10.0 * (e_sub[over] / mat.breakdown_field_V_nm - 1.0))
+                    sigma_bd[over] = np.minimum(1.0e4, np.exp(overdrive))
+
+            sigma[mask] = sigma_dark * f_pf + sigma_ric + sigma_fn + sigma_bd
+
+        return sigma
+
+    def compute_detrapping_rate_ns_inv(
+        self,
+        e_field_mag_V_nm: np.ndarray,
+        temperature_K: float = 300.0,
+    ) -> np.ndarray:
+        """Vectorized Poole-Frenkel assisted Arrhenius detrapping rate (ns^-1) across the 3D grid."""
+        rates = np.zeros(self.grid.shape, dtype=np.float64)
+        for mid in self._unique_mids:
+            mat = self.material_map.get(mid)
+            if mat is None or mat.category in (MaterialCategory.METAL, MaterialCategory.VACUUM):
+                continue
+            if mat.attempt_freq_ns_inv <= 0.0:
+                continue
+            mask = self.material_id_grid == mid
+            e_sub = e_field_mag_V_nm[mask]
+            if mat.eps_r_inf > 0.0:
+                beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(mat.eps_r_inf)
+                e_eff = np.maximum(0.0, mat.trap_energy_eV - beta_pf * np.sqrt(e_sub))
+            else:
+                e_eff = np.full_like(e_sub, max(0.0, mat.trap_energy_eV))
+            x = e_eff / (K_B_EV_K * temperature_K)
+            rates[mask] = np.where(x < 700.0, mat.attempt_freq_ns_inv * np.exp(-np.minimum(x, 700.0)), 0.0)
+        return rates
+
+    def step_transport(
+        self,
+        poisson_solver: PoissonSolver3D,
+        dt_ns: float,
+        temperature_K: float = 300.0,
+        floating_charges_e: Mapping[int, float] | None = None,
+    ) -> np.ndarray:
+        """Advance trapping, recombination, implicit charge relaxation, and breakdown clamping."""
+        if dt_ns <= 0.0:
+            raise ValueError(f"dt_ns must be > 0, got {dt_ns}")
+
+        # 1. Current electric field magnitude
+        e_vec = poisson_solver.compute_electric_field()
+        e_mag = np.linalg.norm(e_vec, axis=-1)
+
+        # 2. SRH trapping / detrapping in dielectrics & semiconductors
+        detrap = self.compute_detrapping_rate_ns_inv(e_mag, temperature_K=temperature_K)
+        nf_new, nt_new = srh_trap_detrap_step(
+            self.n_free,
+            self.n_trapped,
+            self._trap_density_nm3,
+            self.capture_rate_nm3_ns,
+            detrap,
+            dt_ns,
+        )
+        pf_new, pt_new = srh_trap_detrap_step(
+            self.p_free,
+            self.p_trapped,
+            self._trap_density_nm3,
+            self.capture_rate_nm3_ns,
+            detrap,
+            dt_ns,
+        )
+        assert isinstance(nf_new, np.ndarray) and isinstance(nt_new, np.ndarray)
+        assert isinstance(pf_new, np.ndarray) and isinstance(pt_new, np.ndarray)
+        self.n_free = nf_new
+        self.n_trapped = nt_new
+        self.p_free = pf_new
+        self.p_trapped = pt_new
+
+        # 3. Bimolecular free electron-hole recombination (charge-conserving)
+        if self.recombination_rate_nm3_ns > 0.0:
+            k_r = self.recombination_rate_nm3_ns * dt_ns
+            denom = 1.0 + k_r * (self.n_free + self.p_free)
+            dn_rec = np.minimum(
+                np.minimum(self.n_free, self.p_free),
+                (k_r * self.n_free * self.p_free) / denom,
+            )
+            self.n_free -= dn_rec
+            self.p_free -= dn_rec
+
+        # 4. Conductivity & implicit charge relaxation solve:
+        #    -div(eps_0 * (eps_r + dt * sigma_global / eps_0) * grad(phi^{n+1})) = rho^n
+        sigma_S_m = self.compute_conductivity_S_m(e_mag, dt_ns=dt_ns, temperature_K=temperature_K)
+        sigma_global = sigma_S_m * SIGMA_S_M_TO_GLOBAL
+        eps_eff = poisson_solver.eps_r + (dt_ns * sigma_global) / EPSILON_0_E_V_NM
+
+        rho_before = self.net_charge_density_e_nm3()
+        phi_new = poisson_solver.solve(
+            rho_before,
+            floating_charges_e=floating_charges_e,
+            eff_eps_r=eps_eff,
+        )
+
+        # 5. Relax free carrier density according to local Maxwell relaxation factor 1 / (1 + dt / tau)
+        tau_ratio = (dt_ns * sigma_global) / (EPSILON_0_E_V_NM * poisson_solver.eps_r)
+        relax_factor = 1.0 / (1.0 + tau_ratio)
+        active = (~self._is_vacuum) & (~poisson_solver.dirichlet_mask)
+        self.n_free[active] *= relax_factor[active]
+        self.p_free[active] *= relax_factor[active]
+
+        # 6. Dielectric breakdown clamping: ensure |E| <= E_bd in breakdown-enabled insulators
+        eps_bd = eps_eff.copy()
+        for _ in range(8):
+            e_vec_after = poisson_solver.compute_electric_field(phi_new)
+            e_mag_after = np.linalg.norm(e_vec_after, axis=-1)
+            bd_mask = (self._breakdown_field_V_nm > 0.0) & (e_mag_after > self._breakdown_field_V_nm)
+            if not np.any(bd_mask):
+                break
+            max_over = float(np.max(e_mag_after[bd_mask] / self._breakdown_field_V_nm[bd_mask]))
+            if max_over <= 1.001:
+                break
+            # Dilate breakdown mask by 1 cell (6-connected) so source charge cells driving |E| > E_bd discharge
+            discharge_mask = bd_mask.copy()
+            if discharge_mask.shape[0] > 1:
+                discharge_mask[1:, :, :] |= bd_mask[:-1, :, :]
+                discharge_mask[:-1, :, :] |= bd_mask[1:, :, :]
+            if discharge_mask.shape[1] > 1:
+                discharge_mask[:, 1:, :] |= bd_mask[:, :-1, :]
+                discharge_mask[:, :-1, :] |= bd_mask[:, 1:, :]
+            if discharge_mask.shape[2] > 1:
+                discharge_mask[:, :, 1:] |= bd_mask[:, :, :-1]
+                discharge_mask[:, :, :-1] |= bd_mask[:, :, 1:]
+            discharge_mask &= self._is_insulator & (~poisson_solver.dirichlet_mask)
+
+            scale = 1.0 / max_over
+            self.n_free[discharge_mask] *= scale
+            self.p_free[discharge_mask] *= scale
+            self.n_trapped[discharge_mask] *= scale
+            self.p_trapped[discharge_mask] *= scale
+            phi_new = poisson_solver.solve(
+                self.net_charge_density_e_nm3(),
+                floating_charges_e=floating_charges_e,
+                eff_eps_r=eps_bd,
+            )
+
+        # 7. Clear accumulated ionizing energy for next time step
+        self.energy_dep_eV_accum.fill(0.0)
+        return phi_new
