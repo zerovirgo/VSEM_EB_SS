@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import json
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -569,50 +570,209 @@ def load_hdf5(path: str | Path) -> tuple[SimResult, SEMImage | None]:
 # ---------------------------------------------------------------------------
 
 _PARQUET_META_KEY = b"vsem_eb_ss_payload_zjson"
+_PARQUET_AUX_INLINE_KEY = b"vsem_eb_ss_aux_zbin"
+_PARQUET_AUX_FILE_KEY = b"vsem_eb_ss_aux_file"
+_PARQUET_AUX_MAGIC = b"VSAUX002"
+_PARQUET_INLINE_MAX_BYTES = 256 * 1024  # 256 KiB inline Thrift cap
+
+
+def _pack_parquet_aux_binary(
+    sim: SimResult,
+    tracks_cols: dict[str, np.ndarray],
+    traj_cols: dict[str, np.ndarray],
+    verts_cols: dict[str, np.ndarray],
+    sem_image: SEMImage | None,
+) -> bytes:
+    """Pack auxiliary SimResult/SEMImage arrays into a single-zlib binary container (no base64)."""
+    array_manifest: list[dict[str, Any]] = []
+    array_buffers: list[np.ndarray] = []
+
+    def _register(group: str, name: str, arr: np.ndarray) -> None:
+        a = np.ascontiguousarray(arr)
+        array_manifest.append(
+            {
+                "group": group,
+                "name": name,
+                "dtype": str(a.dtype),
+                "shape": list(a.shape),
+                "nbytes": int(a.nbytes),
+            }
+        )
+        array_buffers.append(a)
+
+    for col_name, col_arr in tracks_cols.items():
+        _register("tracks", col_name, col_arr)
+    for col_name, col_arr in traj_cols.items():
+        _register("trajectories", col_name, col_arr)
+    for col_name, col_arr in verts_cols.items():
+        _register("vertices", col_name, col_arr)
+
+    header: dict[str, Any] = {
+        "format_version": 2,
+        "schema_version": SCHEMA_VERSION,
+        "sim_metadata": sim.metadata,
+        "has_charging_state": sim.charging_state is not None,
+        "has_sem_image": sem_image is not None,
+        "arrays": array_manifest,
+    }
+
+    if sim.charging_state is not None:
+        if isinstance(sim.charging_state, dict):
+            cs_json: dict[str, Any] = {}
+            for k, v in sim.charging_state.items():
+                if isinstance(v, np.ndarray):
+                    _register("charging_state", str(k), v)
+                else:
+                    cs_json[str(k)] = v
+            header["charging_state_kind"] = "dict"
+            header["charging_state_json"] = cs_json
+        elif isinstance(sim.charging_state, np.ndarray):
+            _register("charging_state", "__array__", sim.charging_state)
+            header["charging_state_kind"] = "ndarray"
+        else:
+            header["charging_state_kind"] = "json"
+            header["charging_state_json"] = sim.charging_state
+
+    if sem_image is not None:
+        header["sem_image"] = _encode_sem_image_meta(sem_image)
+        for ch_name, ch_arr in sem_image.channels.items():
+            _register("sem_channels", str(ch_name), np.asarray(ch_arr, dtype=np.float64))
+
+    header_bytes = json.dumps(header, default=_json_default).encode("utf-8")
+
+    # Stream directly through a single zlib compressor to keep peak memory low
+    compressor = zlib.compressobj(level=1)
+    chunks: list[bytes] = [
+        compressor.compress(_PARQUET_AUX_MAGIC),
+        compressor.compress(len(header_bytes).to_bytes(4, byteorder="little", signed=False)),
+        compressor.compress(header_bytes),
+    ]
+    for arr in array_buffers:
+        if arr.nbytes > 0:
+            chunks.append(compressor.compress(memoryview(arr).cast("B")))
+    chunks.append(compressor.flush())
+    return b"".join(chunks)
+
+
+def _unpack_parquet_aux_binary(
+    compressed_blob: bytes,
+) -> tuple[
+    list[SimTrack],
+    list[SimVertex],
+    dict[str, Any] | None,
+    dict[str, Any],
+    SEMImage | None,
+]:
+    """Unpack a single-zlib binary auxiliary container written by :func:`_pack_parquet_aux_binary`."""
+    raw = zlib.decompress(compressed_blob)
+    mv = memoryview(raw)
+    magic_len = len(_PARQUET_AUX_MAGIC)
+    if len(mv) < magic_len + 4 or bytes(mv[:magic_len]) != _PARQUET_AUX_MAGIC:
+        raise ValueError("Invalid VSEM_EB_SS Parquet auxiliary binary header.")
+    header_len = int.from_bytes(mv[magic_len : magic_len + 4], byteorder="little", signed=False)
+    pos = magic_len + 4
+    if pos + header_len > len(mv):
+        raise ValueError("Truncated VSEM_EB_SS Parquet auxiliary binary header.")
+    header = json.loads(bytes(mv[pos : pos + header_len]).decode("utf-8"))
+    pos += header_len
+
+    grouped: dict[str, dict[str, np.ndarray]] = {}
+    for entry in header.get("arrays", []):
+        dtype = np.dtype(entry["dtype"])
+        shape = tuple(int(s) for s in entry["shape"])
+        nbytes = int(entry["nbytes"])
+        end = pos + nbytes
+        if end > len(mv):
+            raise ValueError("Truncated VSEM_EB_SS Parquet auxiliary binary payload.")
+        arr = np.frombuffer(mv[pos:end], dtype=dtype).reshape(shape).copy()
+        pos = end
+        grouped.setdefault(str(entry["group"]), {})[str(entry["name"])] = arr
+
+    tcols = grouped.get("tracks")
+    pcols = grouped.get("trajectories")
+    vcols = grouped.get("vertices")
+    tracks = _columns_to_tracks(tcols, pcols) if tcols is not None else []
+    vertices = _columns_to_vertices(vcols) if vcols is not None else []
+    sim_meta = dict(header.get("sim_metadata", {}))
+
+    charging_state: dict[str, Any] | None = None
+    if header.get("has_charging_state"):
+        cs_kind = header.get("charging_state_kind", "dict")
+        cs_arrays = grouped.get("charging_state", {})
+        if cs_kind == "dict":
+            charging_state = dict(header.get("charging_state_json", {}))
+            charging_state.update(cs_arrays)
+        elif cs_kind == "ndarray":
+            charging_state = cs_arrays.get("__array__")  # type: ignore[assignment]
+        else:
+            charging_state = header.get("charging_state_json")
+
+    sem_image: SEMImage | None = None
+    if header.get("has_sem_image"):
+        im_meta = header["sem_image"]
+        channels = dict(grouped.get("sem_channels", {}))
+        sem_image = SEMImage(
+            channels=channels,
+            pixel_size_nm=float(im_meta["pixel_size_nm"]),
+            dwell_time_ns=float(im_meta["dwell_time_ns"]),
+            scan_rate_MHz=float(im_meta["scan_rate_MHz"]),
+            frame_count=int(im_meta["frame_count"]),
+            snr_by_channel=dict(im_meta.get("snr_by_channel", {})),
+            dqe_by_channel=dict(im_meta.get("dqe_by_channel", {})),
+            metadata=dict(im_meta.get("metadata", {})),
+        )
+
+    return tracks, vertices, charging_state, sim_meta, sem_image
 
 
 def save_parquet(
     path: str | Path,
-    sim_result: SimResult | None = None,
+    sim_result: SimResult | Sequence[DetectorSimHit] | None = None,
     sem_image: SEMImage | None = None,
 ) -> Path:
-    """Save ``SimResult`` and/or ``SEMImage`` to a self-contained Apache Parquet file.
+    """Save ``SimResult`` (or a sequence of ``DetectorSimHit``s) and/or ``SEMImage`` to Parquet.
 
     The primary Parquet table stores the ``detector_hits`` columns directly so
-    standard Parquet/Pandas/Polars/Arrow tools can query hit tables natively,
-    while tracks, trajectories, vertices, ``SEMImage``, and metadata are stored
-    in compressed Parquet schema footer metadata for lossless round-trip.
+    standard Parquet/Pandas/Polars/Arrow tools and :func:`load_hits` can query
+    hit tables natively with a tiny Thrift footer. Auxiliary data (tracks,
+    trajectories, vertices, charging state, ``SEMImage``, metadata) are packed
+    into a single-zlib binary container stored inline when ``<= 256 KiB`` and
+    spilled to a sibling ``.vsem_aux`` sidecar file when larger so PyArrow's
+    Thrift footer metadata limit is never exceeded.
     """
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sim = sim_result if sim_result is not None else SimResult()
+    if sim_result is None:
+        sim = SimResult()
+    elif isinstance(sim_result, Sequence) and not isinstance(sim_result, (str, bytes)):
+        sim = SimResult(detector_hits=list(sim_result))
+    else:
+        sim = sim_result
 
     hits_cols = _hits_to_columns(sim.detector_hits)
     tracks_cols, traj_cols = _tracks_to_columns(sim.tracks)
     verts_cols = _vertices_to_columns(sim.vertices)
 
-    extra_payload: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "sim_metadata": sim.metadata,
-        "tracks": _pack_cols_b64(tracks_cols),
-        "trajectories": _pack_cols_b64(traj_cols),
-        "vertices": _pack_cols_b64(verts_cols),
-        "has_sem_image": sem_image is not None,
-    }
-    if sem_image is not None:
-        extra_payload["sem_image"] = _encode_sem_image_meta(sem_image)
-        extra_payload["sem_channels"] = {
-            ch_name: _pack_array_b64(np.asarray(ch_arr, dtype=np.float64))
-            for ch_name, ch_arr in sem_image.channels.items()
-        }
-
-    compressed_meta = zlib.compress(
-        json.dumps(extra_payload, default=_json_default).encode("utf-8"),
-        level=1,
+    compressed_aux = _pack_parquet_aux_binary(
+        sim=sim,
+        tracks_cols=tracks_cols,
+        traj_cols=traj_cols,
+        verts_cols=verts_cols,
+        sem_image=sem_image,
     )
+
     table = pa.table({k: pa.array(v) for k, v in hits_cols.items()})
     existing_meta = dict(table.schema.metadata or {})
-    existing_meta[_PARQUET_META_KEY] = base64.b64encode(compressed_meta)
+    sidecar_path = out_path.with_name(out_path.name + ".vsem_aux")
+
+    if len(compressed_aux) <= _PARQUET_INLINE_MAX_BYTES:
+        existing_meta[_PARQUET_AUX_INLINE_KEY] = base64.b64encode(compressed_aux)
+        if sidecar_path.exists():
+            sidecar_path.unlink()
+    else:
+        sidecar_path.write_bytes(compressed_aux)
+        existing_meta[_PARQUET_AUX_FILE_KEY] = sidecar_path.name.encode("utf-8")
+
     table = table.replace_schema_metadata(existing_meta)
     pq.write_table(table, out_path)
     return out_path
@@ -630,11 +790,40 @@ def load_parquet(path: str | Path) -> tuple[SimResult, SEMImage | None]:
 
     tracks: list[SimTrack] = []
     vertices: list[SimVertex] = []
+    charging_state: dict[str, Any] | None = None
     sim_meta: dict[str, Any] = {}
     sem_image: SEMImage | None = None
 
     schema_meta = table.schema.metadata or {}
-    if _PARQUET_META_KEY in schema_meta:
+    if _PARQUET_AUX_FILE_KEY in schema_meta:
+        sidecar_name = schema_meta[_PARQUET_AUX_FILE_KEY].decode("utf-8")
+        if (
+            not sidecar_name
+            or sidecar_name in (".", "..")
+            or "/" in sidecar_name
+            or "\\" in sidecar_name
+            or "\x00" in sidecar_name
+            or Path(sidecar_name).name != sidecar_name
+        ):
+            raise ValueError(f"Invalid Parquet auxiliary sidecar filename: {sidecar_name!r}")
+        base_dir = in_path.parent.resolve()
+        sidecar_path = (base_dir / sidecar_name).resolve()
+        if sidecar_path.parent != base_dir:
+            raise ValueError(
+                f"Parquet auxiliary sidecar escapes target directory: {sidecar_name!r}"
+            )
+        if not sidecar_path.is_file():
+            raise FileNotFoundError(f"Missing Parquet auxiliary sidecar file: {sidecar_path}")
+        tracks, vertices, charging_state, sim_meta, sem_image = _unpack_parquet_aux_binary(
+            sidecar_path.read_bytes()
+        )
+    elif _PARQUET_AUX_INLINE_KEY in schema_meta:
+        compressed_aux = base64.b64decode(schema_meta[_PARQUET_AUX_INLINE_KEY])
+        tracks, vertices, charging_state, sim_meta, sem_image = _unpack_parquet_aux_binary(
+            compressed_aux
+        )
+    elif _PARQUET_META_KEY in schema_meta:
+        # Backward compatibility with legacy v1 inline JSON+base64 Parquet metadata
         raw_json = zlib.decompress(base64.b64decode(schema_meta[_PARQUET_META_KEY]))
         payload = json.loads(raw_json.decode("utf-8"))
         sim_meta = dict(payload.get("sim_metadata", {}))
@@ -664,24 +853,34 @@ def load_parquet(path: str | Path) -> tuple[SimResult, SEMImage | None]:
         tracks=tracks,
         vertices=vertices,
         detector_hits=hits,
+        charging_state=charging_state,
         metadata=sim_meta,
     )
     return sim_result, sem_image
 
 
 def load_hits(path: str | Path) -> list[DetectorSimHit]:
-    """Load ``DetectorSimHit`` list from ``.root``, ``.h5``/``.hdf5``, or ``.parquet``."""
+    """Load only ``DetectorSimHit`` records from ``.root``, ``.h5``/``.hdf5``, or ``.parquet``."""
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix == ".root":
-        sim_res, _ = load_root(p)
-        return sim_res.detector_hits
+        with uproot.open(p) as root_file:
+            keys = {k.split(";")[0] for k in root_file.keys()}
+            if "detector_hits" not in keys:
+                return []
+            return _columns_to_hits(root_file["detector_hits"].arrays(library="np"))
     if suffix in (".h5", ".hdf5"):
-        sim_res, _ = load_hdf5(p)
-        return sim_res.detector_hits
+        with h5py.File(p, "r") as h5f:
+            if "detector_hits" not in h5f:
+                return []
+            return _columns_to_hits(_read_h5_group(h5f["detector_hits"]))
     if suffix == ".parquet":
-        sim_res, _ = load_parquet(p)
-        return sim_res.detector_hits
+        table = pq.read_table(p)
+        hits_cols = {
+            name: table.column(name).to_numpy(zero_copy_only=False)
+            for name in table.column_names
+        }
+        return _columns_to_hits(hits_cols)
     raise ValueError(
         f"Unsupported hit file extension {suffix!r}; expected '.root', '.h5', '.hdf5', or '.parquet'"
     )

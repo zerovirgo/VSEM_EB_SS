@@ -8,9 +8,13 @@ from vsem_eb_ss.fields.em_fields import (
     EMFieldComponent,
     ExtractorField,
     GridPotentialEField,
+    ImmersionMagneticField,
     MagneticImmersionLens,
     RetardingField,
+    UniformElectricField,
+    UniformMagneticField,
     WienFilter,
+    WienFilterField,
 )
 from vsem_eb_ss.fields.lorentz import (
     LorentzPusher,
@@ -24,10 +28,14 @@ __all__ = [
     "EMFieldComponent",
     "ExtractorField",
     "GridPotentialEField",
+    "ImmersionMagneticField",
     "LorentzPusher",
     "MagneticImmersionLens",
     "RetardingField",
     "TrajectoryResult",
+    "UniformElectricField",
+    "UniformMagneticField",
     "WienFilter",
+    "WienFilterField",
     "boris_step_arrays",
 ]

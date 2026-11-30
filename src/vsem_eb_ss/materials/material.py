@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -245,6 +246,10 @@ class GeoMaterial:
     @property
     def bandgap_eV(self) -> float:
         return self.band_gap_eV
+
+    @property
+    def effective_Z(self) -> float:
+        return self.Z_eff
 
     # --- Structural densities ---
     def number_density_nm3(self) -> float:
@@ -602,6 +607,88 @@ class GeoMixture(GeoMaterial):
             **kwargs,
         )
 
+    def add_element(
+        self,
+        element: GeoElement | str,
+        natoms: float | None = None,
+        *,
+        weight_fraction: float | None = None,
+    ) -> None:
+        """Incrementally add an element by atom count (natoms) or weight fraction."""
+        if (natoms is None) == (weight_fraction is None):
+            raise ValueError(
+                "add_element requires exactly one of 'natoms' or 'weight_fraction'."
+            )
+        el = element if isinstance(element, GeoElement) else get_element(element)
+
+        if natoms is not None:
+            if getattr(self, "_incremental_weights", None):
+                raise ValueError(
+                    "Cannot mix 'natoms' and 'weight_fraction' modes on the same GeoMixture."
+                )
+            n = float(natoms)
+            if not math.isfinite(n) or n <= 0.0:
+                raise ValueError(f"natoms must be finite and > 0, got {natoms}")
+            atoms: dict[str, tuple[GeoElement, float]] = getattr(self, "_incremental_atoms", None)
+            if atoms is None:
+                atoms = {}
+                self._incremental_atoms = atoms
+            if el.symbol in atoms:
+                prev_el, prev_n = atoms[el.symbol]
+                atoms[el.symbol] = (prev_el, prev_n + n)
+            else:
+                atoms[el.symbol] = (el, n)
+
+            total_mass = sum(cnt * e.A for e, cnt in atoms.values())
+            components = tuple((e, (cnt * e.A) / total_mass) for e, cnt in atoms.values())
+            self.components = components
+            self.composition = {sym: cnt for sym, (_, cnt) in atoms.items()}
+            self.molar_mass_g_mol = float(total_mass)
+            self.Z_eff = float(sum(w * e.Z for e, w in components))
+            self.A_eff = float(1.0 / sum(w / e.A for e, w in components))
+            self.mean_excitation_eV = float(_compute_bragg_mean_excitation(components))
+        else:
+            assert weight_fraction is not None
+            if getattr(self, "_incremental_atoms", None):
+                raise ValueError(
+                    "Cannot mix 'natoms' and 'weight_fraction' modes on the same GeoMixture."
+                )
+            wf = float(weight_fraction)
+            if not math.isfinite(wf) or wf <= 0.0 or wf > 1.0:
+                raise ValueError(f"weight_fraction must be in (0, 1], got {weight_fraction}")
+            weights: dict[str, tuple[GeoElement, float]] = getattr(
+                self, "_incremental_weights", None
+            )
+            if weights is None:
+                weights = {}
+                self._incremental_weights = weights
+            prev_total_w = sum(w for _, w in weights.values())
+            total_w = prev_total_w + wf
+            if total_w > 1.0 + 1.0e-6:
+                raise ValueError(
+                    f"Cumulative weight fractions exceed 1.0 (got {total_w:.6f})"
+                )
+            if el.symbol in weights:
+                prev_el, prev_w = weights[el.symbol]
+                weights[el.symbol] = (prev_el, prev_w + wf)
+            else:
+                weights[el.symbol] = (el, wf)
+
+            components = tuple((e, w / total_w) for e, w in weights.values())
+            self.components = components
+            mols = [(e.symbol, w / e.A) for e, w in components]
+            total_mol = sum(v for _, v in mols)
+            self.composition = {sym: v / total_mol for sym, v in mols}
+            self.Z_eff = float(sum(w * e.Z for e, w in components))
+            self.A_eff = float(1.0 / sum(w / e.A for e, w in components))
+            self.molar_mass_g_mol = self.A_eff
+            self.mean_excitation_eV = float(_compute_bragg_mean_excitation(components))
+
+        if self.category != MaterialCategory.VACUUM:
+            n_at = self.number_density_nm3()
+            if n_at > 0.0:
+                self.q_max_nm_inv = (6.0 * (math.pi**2) * n_at) ** (1.0 / 3.0)
+
     @property
     def weight_fractions(self) -> dict[str, float]:
         return {el.symbol: w for el, w in self.components}
@@ -615,7 +702,10 @@ class GeoMixture(GeoMaterial):
         return {sym: v / total for sym, v in mols}
 
 
-@dataclass
+_AUTO_MEDIUM_ID_COUNTER = itertools.count(1)
+
+
+@dataclass(init=False)
 class GeoMedium:
     """Tracking, EM, charging, thermal, and sensitive-detector medium (ROOT TGeoMedium)."""
 
@@ -632,6 +722,72 @@ class GeoMedium:
     max_step_nm: float = 1.0e6
     min_energy_eV: float = 1.0
     boundary_epsil_nm: float = 1.0e-4
+
+    def __init__(
+        self,
+        medium_id: int | str | None = None,
+        name: str | GeoMaterial | None = None,
+        material: GeoMaterial | None = None,
+        is_sensitive_detector: bool = False,
+        detector_id: int | None = None,
+        field_type: FieldType | str = FieldType.NONE,
+        bias_voltage_V: float = 0.0,
+        is_floating_conductor: bool = False,
+        charging_enabled: bool = True,
+        temperature_K: float = 300.0,
+        max_step_nm: float = 1.0e6,
+        min_energy_eV: float = 1.0,
+        boundary_epsil_nm: float = 1.0e-4,
+    ) -> None:
+        if isinstance(medium_id, str):
+            # Calling form: GeoMedium(name, material=...) or GeoMedium(name, mat)
+            resolved_name = medium_id
+            if isinstance(name, GeoMaterial) and material is None:
+                resolved_material: GeoMaterial | None = name
+            else:
+                resolved_material = material
+            resolved_mid: int | None = None
+        else:
+            resolved_mid = medium_id
+            if name is None or isinstance(name, GeoMaterial):
+                raise TypeError("GeoMedium requires a string 'name'")
+            resolved_name = name
+            resolved_material = material
+
+        if resolved_material is None:
+            from vsem_eb_ss.materials.library import VACUUM
+
+            resolved_material = VACUUM
+
+        if resolved_mid is None:
+            self._auto_medium_id = True
+            if resolved_material.category == MaterialCategory.VACUUM:
+                resolved_mid = 0
+            else:
+                resolved_mid = next(_AUTO_MEDIUM_ID_COUNTER)
+        else:
+            self._auto_medium_id = False
+            resolved_mid = int(resolved_mid)
+
+        if detector_id is None:
+            resolved_det_id = 0 if is_sensitive_detector else -1
+        else:
+            resolved_det_id = int(detector_id)
+
+        self.medium_id = resolved_mid
+        self.name = resolved_name
+        self.material = resolved_material
+        self.is_sensitive_detector = bool(is_sensitive_detector)
+        self.detector_id = resolved_det_id
+        self.field_type = field_type  # type: ignore[assignment]
+        self.bias_voltage_V = float(bias_voltage_V)
+        self.is_floating_conductor = bool(is_floating_conductor)
+        self.charging_enabled = bool(charging_enabled)
+        self.temperature_K = float(temperature_K)
+        self.max_step_nm = float(max_step_nm)
+        self.min_energy_eV = float(min_energy_eV)
+        self.boundary_epsil_nm = float(boundary_epsil_nm)
+        self.__post_init__()
 
     def __post_init__(self) -> None:
         self.field_type = FieldType(self.field_type)

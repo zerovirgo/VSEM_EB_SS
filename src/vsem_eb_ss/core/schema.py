@@ -70,6 +70,15 @@ class ScanPattern(str, Enum):
     RANDOM_VECTOR = "random_vector"
     MULTI_FRAME = "multi_frame"
 
+    @classmethod
+    def _missing_(cls, value: object) -> ScanPattern | None:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            for member in cls:
+                if member.value == norm or member.name.lower() == norm:
+                    return member
+        return None
+
 
 def _coerce_vec3(value: Any, name: str) -> np.ndarray:
     arr = np.asarray(value, dtype=np.float64)
@@ -93,8 +102,11 @@ class ScanConfig:
     interlace_stride: int = 2
     origin_nm: tuple[float, float] = (0.0, 0.0)
     seed: int = 42
+    frame_count: int | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.frame_count is not None:
+            self.n_frames = int(self.frame_count)
         if self.nx <= 0 or self.ny <= 0:
             raise ValueError(f"nx and ny must be positive, got ({self.nx}, {self.ny})")
         if self.pixel_size_nm <= 0.0:
@@ -111,6 +123,7 @@ class ScanConfig:
             raise ValueError(f"interlace_stride must be >= 1, got {self.interlace_stride}")
         self.pattern = ScanPattern(self.pattern)
         self.origin_nm = (float(self.origin_nm[0]), float(self.origin_nm[1]))
+        self.frame_count = self.n_frames
 
     @property
     def scan_rate_MHz(self) -> float:

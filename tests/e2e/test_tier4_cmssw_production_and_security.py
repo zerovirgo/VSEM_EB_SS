@@ -36,6 +36,7 @@ def test_t4_scenario6_full_cmssw_production_and_exports(
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.detectors.bse_ssd import SSDBSEDetector
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.geometry.semiconductor import FinFET

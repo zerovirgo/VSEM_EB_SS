@@ -557,3 +557,11 @@ class PoissonSolver3D:
             return e_vec
         e_batch, _ = interp.evaluate_batch(arr)
         return e_batch
+
+
+def __getattr__(name: str) -> object:
+    if name == "ChargingSolver":
+        from vsem_eb_ss.charging.voltage_contrast import ChargingSolver
+
+        return ChargingSolver
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

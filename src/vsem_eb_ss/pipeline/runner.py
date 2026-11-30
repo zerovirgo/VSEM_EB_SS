@@ -86,8 +86,19 @@ class PipelineConfig:
     seed: int = 42
     save_hits_path: str | Path | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    geometry: Any = None
+    beam_config: Any = None
+    em_field: Any = None
+    charging_solver: Any = None
+    acc_controller: Any = None
 
     def __post_init__(self) -> None:
+        if self.beam_config is not None:
+            b_cfg = getattr(self.beam_config, "config", self.beam_config)
+            if hasattr(b_cfg, "energy_eV"):
+                self.beam_energy_eV = float(b_cfg.energy_eV)
+            if hasattr(b_cfg, "emission_z_nm") and self.beam_z_nm == 500.0:
+                self.beam_z_nm = float(b_cfg.emission_z_nm)
         if self.beam_energy_eV <= 0.0:
             raise ValueError(f"beam_energy_eV must be positive, got {self.beam_energy_eV}")
         if self.temperature_K <= 0.0:
@@ -125,6 +136,226 @@ class SimulationPipeline:
         self.beam_generator = beam_generator
         self.transport_engine = transport_engine
 
+    def _resolve_active_geometry(self, config: PipelineConfig) -> Any:
+        return config.geometry if config.geometry is not None else self.geometry
+
+    def _resolve_safe_emission_z_nm(
+        self,
+        geometry: Any,
+        scan_config: ScanConfig,
+        requested_z_nm: float,
+    ) -> float:
+        """Ensure emission_z_nm lies inside unobstructed vacuum above the specimen."""
+        req_z = float(requested_z_nm)
+        if geometry is None:
+            return req_z
+        try:
+            from vsem_eb_ss.geometry.navigator import CompiledGeometry, Navigator
+            from vsem_eb_ss.geometry.semiconductor import VolumeRole
+            from vsem_eb_ss.geometry.volume import GeoManager
+            from vsem_eb_ss.materials.material import MaterialCategory
+
+            if isinstance(geometry, Navigator):
+                nav = geometry
+                compiled = nav.compiled
+            elif isinstance(geometry, CompiledGeometry):
+                compiled = geometry
+                nav = Navigator(compiled)
+            elif isinstance(geometry, GeoManager):
+                compiled = geometry.compile()
+                nav = Navigator(compiled)
+            else:
+                return req_z
+        except (ImportError, TypeError, AttributeError):
+            return req_z
+
+        obstacle_roles = frozenset(
+            (
+                int(VolumeRole.CHAMBER_WALL),
+                int(VolumeRole.POLE_PIECE),
+                int(VolumeRole.APERTURE),
+                int(VolumeRole.DETECTOR),
+                int(VolumeRole.DETECTOR_HOUSING),
+            )
+        )
+
+        def _is_vacuum_medium(mid: int) -> bool:
+            med = compiled.medium_map.get(int(mid))
+            return med is not None and med.material.category == MaterialCategory.VACUUM
+
+        def _is_obstacle_node(nid: int) -> bool:
+            if nid <= 0 or nid >= compiled.n_geo_nodes:
+                return False
+            return (
+                bool(compiled.node_is_sensitive[nid])
+                or int(compiled.node_role[nid]) in obstacle_roles
+            )
+
+        def _is_specimen_node(nid: int) -> bool:
+            if nid <= 0 or nid >= compiled.n_geo_nodes:
+                return False
+            if _is_obstacle_node(nid):
+                return False
+            if int(compiled.node_role[nid]) != int(VolumeRole.SPECIMEN):
+                return False
+            return not _is_vacuum_medium(int(compiled.node_medium_id[nid]))
+
+        # Representative XY sample points across the scan ROI (center + pixel-center corners)
+        ox, oy = float(scan_config.origin_nm[0]), float(scan_config.origin_nm[1])
+        px = float(scan_config.pixel_size_nm)
+        nx = max(int(scan_config.nx), 1)
+        ny = max(int(scan_config.ny), 1)
+        x0 = ox + 0.5 * px
+        x1 = ox + (nx - 0.5) * px
+        y0 = oy + 0.5 * px
+        y1 = oy + (ny - 0.5) * px
+        cx = ox + 0.5 * nx * px
+        cy = oy + 0.5 * ny * px
+        roi_x_min, roi_x_max = min(x0, x1), max(x0, x1)
+        roi_y_min, roi_y_max = min(y0, y1), max(y0, y1)
+
+        world_x_min, world_y_min, world_z_min = (
+            float(compiled.world_bbox_min[0]),
+            float(compiled.world_bbox_min[1]),
+            float(compiled.world_bbox_min[2]),
+        )
+        world_x_max, world_y_max, world_z_max = (
+            float(compiled.world_bbox_max[0]),
+            float(compiled.world_bbox_max[1]),
+            float(compiled.world_bbox_max[2]),
+        )
+        eps = max(float(compiled.epsil_nm) * 10.0, 1.0e-3)
+
+        raw_samples = [(cx, cy), (x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+        sample_xy: list[tuple[float, float]] = []
+        for sx, sy in raw_samples:
+            if not (world_x_min + eps < sx < world_x_max - eps):
+                continue
+            if not (world_y_min + eps < sy < world_y_max - eps):
+                continue
+            if all(abs(sx - q[0]) > 1.0e-12 or abs(sy - q[1]) > 1.0e-12 for q in sample_xy):
+                sample_xy.append((sx, sy))
+        if not sample_xy:
+            sample_xy = [(cx, cy)]
+
+        # Compute specimen vertical extent from compiled specimen nodes
+        spec_z_maxs: list[float] = []
+        spec_z_mins: list[float] = []
+        for nid in range(1, compiled.n_geo_nodes):
+            if _is_specimen_node(nid):
+                spec_z_maxs.append(float(compiled.node_bbox_max[nid, 2]))
+                spec_z_mins.append(float(compiled.node_bbox_min[nid, 2]))
+        if spec_z_maxs:
+            z_specimen_top = max(spec_z_maxs)
+            z_specimen_bottom = min(spec_z_mins)
+        else:
+            z_specimen_top = 0.0
+            z_specimen_bottom = 0.0
+
+        down_dir = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+        def _is_unobstructed_vacuum_z(z_val: float) -> bool:
+            if z_val <= z_specimen_top + eps:
+                return False
+            if not (world_z_min + eps < z_val < world_z_max - eps):
+                return False
+            max_dn = max(1.0, z_val - world_z_min)
+            for sx, sy in sample_xy:
+                pos = np.array([sx, sy, z_val], dtype=np.float64)
+                _, mid = nav.locate_point(pos)
+                if not _is_vacuum_medium(mid):
+                    return False
+                dist_dn, _, next_nid, _ = nav.find_next_boundary(pos, down_dir, max_step_nm=max_dn)
+                if next_nid > 0 and _is_obstacle_node(next_nid):
+                    z_hit = z_val - float(dist_dn)
+                    if bool(compiled.node_is_sensitive[next_nid]) or z_hit > z_specimen_bottom:
+                        return False
+            return True
+
+        # 1. Preserve requested_z_nm unchanged if it is already valid unobstructed vacuum
+        if _is_unobstructed_vacuum_z(req_z):
+            return req_z
+
+        # 2. Auto-adjust strictly inside the vacuum gap (z_specimen_top, z_upper_obstacle)
+        probe_eps = max(float(compiled.epsil_nm) * 100.0, 0.05)
+        up_dir = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        z_probe = z_specimen_top + probe_eps
+        z_upper = world_z_max
+        hit_flush_obstacle = False
+        for _ in range(16):
+            if z_probe >= world_z_max - probe_eps:
+                break
+            all_vac = True
+            next_z_probe = z_probe
+            for sx, sy in sample_xy:
+                pos = np.array([sx, sy, z_probe], dtype=np.float64)
+                nid, mid = nav.locate_point(pos)
+                if not _is_vacuum_medium(mid):
+                    if _is_obstacle_node(nid):
+                        z_upper = min(z_upper, z_probe)
+                        hit_flush_obstacle = True
+                        all_vac = False
+                        break
+                    all_vac = False
+                    dist_out, _, _, _ = nav.find_next_boundary(
+                        pos, up_dir, max_step_nm=max(1.0, world_z_max - z_probe)
+                    )
+                    next_z_probe = max(next_z_probe, z_probe + float(dist_out) + probe_eps)
+            if hit_flush_obstacle or all_vac:
+                break
+            z_probe = next_z_probe
+
+        z_floor = max(z_specimen_top, z_probe - probe_eps)
+
+        # Determine lowest upper obstacle above z_floor overlapping ROI or hit by upward rays
+        for nid in range(1, compiled.n_geo_nodes):
+            if not _is_obstacle_node(nid):
+                continue
+            bmin = compiled.node_bbox_min[nid]
+            bmax = compiled.node_bbox_max[nid]
+            xy_overlaps = (
+                float(bmax[0]) >= roi_x_min
+                and float(bmin[0]) <= roi_x_max
+                and float(bmax[1]) >= roi_y_min
+                and float(bmin[1]) <= roi_y_max
+            )
+            if xy_overlaps and float(bmin[2]) > z_floor + probe_eps:
+                z_upper = min(z_upper, float(bmin[2]))
+
+        if not hit_flush_obstacle and z_probe < world_z_max - probe_eps:
+            max_up = max(1.0, world_z_max - z_probe)
+            for sx, sy in sample_xy:
+                pos = np.array([sx, sy, z_probe], dtype=np.float64)
+                _, mid = nav.locate_point(pos)
+                if _is_vacuum_medium(mid):
+                    dist_up, _, next_nid, _ = nav.find_next_boundary(
+                        pos, up_dir, max_step_nm=max_up
+                    )
+                    z_hit_up = min(world_z_max, z_probe + float(dist_up))
+                    if next_nid > 0 and z_hit_up > z_probe + eps:
+                        z_upper = min(z_upper, z_hit_up)
+
+        gap = z_upper - z_floor
+        if gap > 2.0 * eps:
+            margin = min(1.0, 0.1 * gap)
+            candidates: list[float] = []
+            if z_floor + margin <= req_z <= z_upper - margin:
+                candidates.append(req_z)
+            for frac in (0.4, 0.5, 0.25, 0.75, 0.15, 0.85):
+                z_cand = min(max(z_floor + frac * gap, z_floor + margin), z_upper - margin)
+                candidates.append(float(z_cand))
+
+            for z_cand in candidates:
+                if z_cand > z_specimen_top + eps and _is_unobstructed_vacuum_z(z_cand):
+                    return float(z_cand)
+
+        raise ValueError(
+            f"No unobstructed vacuum emission height found above specimen top "
+            f"z={z_specimen_top:.3f} nm (upper obstacle z={z_upper:.3f} nm, "
+            f"world_z_max={world_z_max:.3f} nm, requested={req_z:.3f} nm)."
+        )
+
     # ------------------------------------------------------------------
     # Stage 1: GEN
     # ------------------------------------------------------------------
@@ -138,15 +369,38 @@ class SimulationPipeline:
                 return list(self.beam_generator.generate(config.scan_config, config.beam_energy_eV, rng))
             raise TypeError("beam_generator must be callable or provide a .generate(...) method")
 
+        active_geo = self._resolve_active_geometry(config)
+        z_emit = self._resolve_safe_emission_z_nm(active_geo, config.scan_config, config.beam_z_nm)
+
         # Lazy import of M4 beam scanner if available
         try:
-            from vsem_eb_ss.beam.scanner import generate_beam_events  # type: ignore[import-not-found]
+            from dataclasses import replace as dc_replace
+
+            from vsem_eb_ss.beam.optics import BeamConfig, BeamOptics
+            from vsem_eb_ss.beam.scanner import generate_beam_events
+
+            eff_scan = config.scan_config
+            beam_optics_arg: BeamOptics | BeamConfig | None = None
+            if config.beam_config is not None:
+                b_cfg = (
+                    config.beam_config.config
+                    if isinstance(config.beam_config, BeamOptics)
+                    else config.beam_config
+                )
+                if isinstance(b_cfg, BeamConfig):
+                    if abs(b_cfg.beam_current_pA - eff_scan.beam_current_pA) > 1.0e-12:
+                        eff_scan = dc_replace(eff_scan, beam_current_pA=b_cfg.beam_current_pA)
+                    if abs(b_cfg.emission_z_nm - z_emit) > 1.0e-9:
+                        b_cfg = dc_replace(b_cfg, emission_z_nm=z_emit)
+                    beam_optics_arg = BeamOptics(b_cfg)
 
             return list(
                 generate_beam_events(
-                    config.scan_config,
+                    eff_scan,
+                    beam_optics=beam_optics_arg,
                     energy_eV=config.beam_energy_eV,
-                    z_start_nm=config.beam_z_nm,
+                    z_start_nm=z_emit,
+                    temperature_K=config.temperature_K,
                     rng=rng,
                 )
             )
@@ -180,7 +434,7 @@ class SimulationPipeline:
                             pixel_ix=ix,
                             pixel_iy=iy,
                             scan_time_ns=t_ns + dt_off,
-                            pos_nm=np.array([px_x, px_y, config.beam_z_nm], dtype=np.float64),
+                            pos_nm=np.array([px_x, px_y, z_emit], dtype=np.float64),
                             dir=np.array([0.0, 0.0, -1.0], dtype=np.float64),
                             energy_eV=config.beam_energy_eV,
                             beam_current_pA=sc.beam_current_pA,
@@ -202,25 +456,30 @@ class SimulationPipeline:
         config: PipelineConfig,
     ) -> SimResult:
         """Run Monte Carlo + EM + Charging/ACC transport producing :class:`SimResult`."""
+        geo = self._resolve_active_geometry(config)
+        em_field = config.em_field if config.em_field is not None else self.em_field
+        charging = config.charging_solver if config.charging_solver is not None else self.charging_solver
+        acc = config.acc_controller if config.acc_controller is not None else self.acc_controller
+
         if self.transport_engine is not None:
             if hasattr(self.transport_engine, "run"):
                 return self.transport_engine.run(
-                    self.geometry,
+                    geo,
                     beam_events,
-                    em_field=self.em_field,
-                    charging_solver=self.charging_solver,
-                    acc_controller=self.acc_controller,
+                    em_field=em_field,
+                    charging_solver=charging,
+                    acc_controller=acc,
                     temperature_K=config.temperature_K,
                     record_trajectories=config.record_trajectories,
                     backend=config.backend,
                 )
             if callable(self.transport_engine):
                 return self.transport_engine(
-                    self.geometry,
+                    geo,
                     beam_events,
-                    em_field=self.em_field,
-                    charging_solver=self.charging_solver,
-                    acc_controller=self.acc_controller,
+                    em_field=em_field,
+                    charging_solver=charging,
+                    acc_controller=acc,
                     temperature_K=config.temperature_K,
                     record_trajectories=config.record_trajectories,
                     backend=config.backend,
@@ -229,7 +488,7 @@ class SimulationPipeline:
 
         # Lazy import of M4 TransportEngine
         try:
-            from vsem_eb_ss.transport.engine import TransportEngine  # type: ignore[import-not-found]
+            from vsem_eb_ss.transport.engine import TransportEngine
         except ImportError as exc:
             raise ImportError(
                 "M4 TransportEngine (vsem_eb_ss.transport.engine) is not installed; "
@@ -238,11 +497,11 @@ class SimulationPipeline:
 
         engine = TransportEngine()
         return engine.run(
-            self.geometry,
+            geo,
             beam_events,
-            em_field=self.em_field,
-            charging_solver=self.charging_solver,
-            acc_controller=self.acc_controller,
+            em_field=em_field,
+            charging_solver=charging,
+            acc_controller=acc,
             temperature_K=config.temperature_K,
             record_trajectories=config.record_trajectories,
             backend=config.backend,

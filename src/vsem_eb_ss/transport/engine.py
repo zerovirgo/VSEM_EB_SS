@@ -169,7 +169,7 @@ def _finalize_track_species(
         return ParticleSpecies.ABSORBED
 
     if generation == 0:
-        if entered_specimen == 1 and (exit_energy_eV >= SE_ENERGY_CUTOFF_EV or bse_flag == 1):
+        if entered_specimen == 1 and bse_flag == 1 and exit_energy_eV >= SE_ENERGY_CUTOFF_EV:
             return ParticleSpecies.BSE
         return ParticleSpecies.PE
 

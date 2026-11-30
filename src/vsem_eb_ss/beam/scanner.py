@@ -351,3 +351,40 @@ def generate_beam_events(
         fixed_electrons_per_pixel=fixed_electrons_per_pixel,
     )
     return scanner.generate(rng=rng)
+
+
+class ScanGenerator:
+    """High-level scan event generator syncing beam current and delegating to :class:`BeamScanner`."""
+
+    def generate(
+        self,
+        scan_config: ScanConfig,
+        beam_config: BeamConfig | BeamOptics | None = None,
+        *,
+        rng: np.random.Generator | None = None,
+        fixed_electrons_per_pixel: int | None = None,
+    ) -> list[BeamEvent]:
+        """Generate chronological :class:`BeamEvent` list for ``scan_config`` and ``beam_config``."""
+        effective_scan = scan_config
+        if beam_config is not None:
+            b_cfg = beam_config.config if isinstance(beam_config, BeamOptics) else beam_config
+            if abs(b_cfg.beam_current_pA - scan_config.beam_current_pA) > 1.0e-12:
+                effective_scan = ScanConfig(
+                    nx=scan_config.nx,
+                    ny=scan_config.ny,
+                    pixel_size_nm=scan_config.pixel_size_nm,
+                    dwell_time_ns=scan_config.dwell_time_ns,
+                    beam_current_pA=b_cfg.beam_current_pA,
+                    pattern=scan_config.pattern,
+                    n_frames=scan_config.n_frames,
+                    flyback_time_ns=scan_config.flyback_time_ns,
+                    interlace_stride=scan_config.interlace_stride,
+                    origin_nm=scan_config.origin_nm,
+                    seed=scan_config.seed,
+                )
+        scanner = BeamScanner(
+            effective_scan,
+            beam_optics=beam_config,
+            fixed_electrons_per_pixel=fixed_electrons_per_pixel,
+        )
+        return scanner.generate(rng=rng)

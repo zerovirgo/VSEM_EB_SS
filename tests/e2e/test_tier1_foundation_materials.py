@@ -80,6 +80,7 @@ def test_t1_tgeo_element_material_mixture_medium_hierarchy() -> None:
 def test_t1_eleven_semiconductor_materials_library_loaded() -> None:
     """Feature #4: All 11 standard semiconductor materials load with valid physical properties."""
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.materials.library import get_material
 
     expected_names = ["Si", "SiO2", "Si3N4", "HfO2", "PMMA", "Cu", "W", "Al", "TiN", "Au", "C"]
@@ -110,6 +111,7 @@ def test_t1_eleven_semiconductor_materials_library_loaded() -> None:
 def test_t1_elastic_mott_acoustic_lo_phonon_and_polaron_mfp(rng: Any) -> None:
     """Feature #5: Mott elastic, acoustic/LO phonon, and polaron trapping physics."""
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.core.schema import ProcessType
     from vsem_eb_ss.materials.cross_sections import MaterialCrossSections
     from vsem_eb_ss.materials.library import get_material
@@ -146,6 +148,7 @@ def test_t1_elastic_mott_acoustic_lo_phonon_and_polaron_mfp(rng: Any) -> None:
 def test_t1_inelastic_fpa_mermin_and_innershell_sampling(rng: Any) -> None:
     """Feature #6: FPA/Mermin dielectric inelastic and inner-shell ionization sampling."""
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.core.schema import ProcessType
     from vsem_eb_ss.materials.cross_sections import MaterialCrossSections
     from vsem_eb_ss.materials.library import get_material
@@ -169,6 +172,7 @@ def test_t1_inelastic_fpa_mermin_and_innershell_sampling(rng: Any) -> None:
 def test_t1_dynamic_temperature_physics_77k_to_600k() -> None:
     """Feature #7: Dynamic temperature physics across 77 K, 300 K, and 600 K."""
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.materials.cross_sections import MaterialCrossSections
     from vsem_eb_ss.materials.library import get_material
 
@@ -197,6 +201,7 @@ def test_t1_dynamic_temperature_physics_77k_to_600k() -> None:
 def test_t1_cmssw_schema_dataclasses_and_enums() -> None:
     """Feature #8: CMSSW data-tier schemas and IntEnums match PROJECT.md contracts."""
     import numpy as np
+
     from vsem_eb_ss.core.schema import (
         BeamEvent,
         DetectorDigi,

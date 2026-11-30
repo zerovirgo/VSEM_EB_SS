@@ -22,7 +22,9 @@ pytestmark = pytest.mark.tier2
 def test_t2_plotly_3d_lod_subsampling_large_trajectory_set(flat_si_wafer_geo: Any) -> None:
     """Feature #29: Plotly 3D LOD subsampling caps large 5,000-track inputs without stalling."""
     import time
+
     import numpy as np
+
     from vsem_eb_ss.core.schema import ParticleSpecies, SimTrack
     from vsem_eb_ss.viz.scene3d import build_3d_scene
 
@@ -60,6 +62,7 @@ def test_t2_plotly_3d_lod_subsampling_large_trajectory_set(flat_si_wafer_geo: An
 def test_t2_viz_missing_trajectories_warns_or_handles_gracefully(flat_si_wafer_geo: Any) -> None:
     """Feature #29: Passing SimTracks with traj_pos_nm=None renders cleanly without crashing."""
     import plotly.graph_objects as go
+
     from vsem_eb_ss.core.schema import ParticleSpecies, SimTrack
     from vsem_eb_ss.viz.scene3d import build_3d_scene
 
@@ -150,6 +153,7 @@ def test_t2_cli_invalid_arguments_and_missing_config_nonzero_exit(repo_root: Pat
 def test_t2_2d_image_viewer_handles_all_zero_and_saturated_channels(artifact_dir: Path) -> None:
     """Feature #29: 2D viewer & 16-bit TIFF/PNG export handle all-zero and saturated channels cleanly."""
     import numpy as np
+
     from vsem_eb_ss.core.schema import SEMImage
     from vsem_eb_ss.viz.image2d import export_sem_png, export_sem_tiff16
 

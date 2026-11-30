@@ -503,6 +503,147 @@ class WienFilter(EMFieldComponent):
         return e, b
 
 
+class UniformElectricField(EMFieldComponent):
+    """Spatially uniform 3D electric field ``E_V_nm`` (V/nm) throughout space."""
+
+    def __init__(
+        self,
+        E_V_nm: ArrayLike,
+        name: str = "uniform_electric",
+        enabled: bool = True,
+    ) -> None:
+        super().__init__(name=name, enabled=enabled)
+        self.E_V_nm = _as_pos3(E_V_nm).copy()
+
+    def evaluate(
+        self,
+        pos_nm: ArrayLike,
+        time_ns: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del time_ns
+        _as_pos3(pos_nm)
+        b = np.zeros(3, dtype=np.float64)
+        if not self.enabled:
+            return np.zeros(3, dtype=np.float64), b
+        return self.E_V_nm.copy(), b
+
+    def evaluate_batch(
+        self,
+        pos_nm: ArrayLike,
+        time_ns: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del time_ns
+        pts = _as_pos_batch(pos_nm)
+        n = pts.shape[0]
+        b = np.zeros((n, 3), dtype=np.float64)
+        if not self.enabled or n == 0:
+            return np.zeros((n, 3), dtype=np.float64), b
+        return np.broadcast_to(self.E_V_nm[np.newaxis, :], (n, 3)).copy(), b
+
+
+class UniformMagneticField(EMFieldComponent):
+    """Spatially uniform 3D magnetic field ``B_T`` (Tesla) throughout space."""
+
+    def __init__(
+        self,
+        B_T: ArrayLike,
+        name: str = "uniform_magnetic",
+        enabled: bool = True,
+    ) -> None:
+        super().__init__(name=name, enabled=enabled)
+        self.B_T = _as_pos3(B_T).copy()
+
+    def evaluate(
+        self,
+        pos_nm: ArrayLike,
+        time_ns: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del time_ns
+        _as_pos3(pos_nm)
+        e = np.zeros(3, dtype=np.float64)
+        if not self.enabled:
+            return e, np.zeros(3, dtype=np.float64)
+        return e, self.B_T.copy()
+
+    def evaluate_batch(
+        self,
+        pos_nm: ArrayLike,
+        time_ns: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del time_ns
+        pts = _as_pos_batch(pos_nm)
+        n = pts.shape[0]
+        e = np.zeros((n, 3), dtype=np.float64)
+        if not self.enabled or n == 0:
+            return e, np.zeros((n, 3), dtype=np.float64)
+        return e, np.broadcast_to(self.B_T[np.newaxis, :], (n, 3)).copy()
+
+
+class ImmersionMagneticField(MagneticImmersionLens):
+    """Axisymmetric immersion magnetic lens accepting ``decay_length_nm`` alias for ``a_nm``."""
+
+    def __init__(
+        self,
+        B0_T: float = 0.1,
+        z0_nm: float = 0.0,
+        decay_length_nm: float = 200.0,
+        *,
+        x0_nm: float = 0.0,
+        y0_nm: float = 0.0,
+        profile: Literal["glaser", "gaussian", "uniform"] = "glaser",
+        name: str = "immersion_magnetic",
+        enabled: bool = True,
+    ) -> None:
+        super().__init__(
+            B0_T=B0_T,
+            a_nm=decay_length_nm,
+            z0_nm=z0_nm,
+            x0_nm=x0_nm,
+            y0_nm=y0_nm,
+            profile=profile,
+            name=name,
+            enabled=enabled,
+        )
+        self.decay_length_nm = float(decay_length_nm)
+
+
+class WienFilterField(WienFilter):
+    """Wien E x B velocity/energy filter constructed directly from ``E0_pass_eV`` and ``B_T``."""
+
+    def __init__(
+        self,
+        E0_pass_eV: float,
+        B_T: float,
+        z_min_nm: float = -math.inf,
+        z_max_nm: float = math.inf,
+        direction_z: int = +1,
+        r_max_nm: float = math.inf,
+        edge_width_nm: float = 0.0,
+        name: str = "wien_filter",
+        enabled: bool = True,
+    ) -> None:
+        e_pass = float(E0_pass_eV)
+        b_val = float(B_T)
+        if not math.isfinite(e_pass) or e_pass <= 0.0:
+            raise ValueError(f"E0_pass_eV must be positive and finite, got {E0_pass_eV}")
+        if not math.isfinite(b_val) or b_val == 0.0:
+            raise ValueError(f"B_T must be non-zero and finite for WienFilterField, got {B_T}")
+        if direction_z not in (-1, +1):
+            raise ValueError(f"direction_z must be +1 or -1, got {direction_z}")
+        v0 = energy_to_speed_nm_ns(e_pass)
+        e0 = (direction_z * v0 * b_val) / V_PER_NM_TO_V_M
+        super().__init__(
+            E0_V_nm=e0,
+            B0_T=b_val,
+            z_min_nm=z_min_nm,
+            z_max_nm=z_max_nm,
+            r_max_nm=r_max_nm,
+            edge_width_nm=edge_width_nm,
+            name=name,
+            enabled=enabled,
+        )
+
+
 class DetectorEField(EMFieldComponent):
     """Localized biased detector collector / Faraday cage field.
 

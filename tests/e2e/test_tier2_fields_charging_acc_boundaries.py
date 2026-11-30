@@ -16,6 +16,7 @@ pytestmark = pytest.mark.tier2
 def test_t2_electron_mirror_reflection_vs_leq_minus_e0() -> None:
     """Features #15, #18: 500 eV electron approaching -600 V surface reflects cleanly above z=0."""
     import numpy as np
+
     from vsem_eb_ss.core.constants import ELECTRON_MASS_EV_C2, SPEED_OF_LIGHT_NM_NS
     from vsem_eb_ss.fields.em_fields import UniformElectricField
     from vsem_eb_ss.fields.lorentz import LorentzPusher
@@ -56,6 +57,7 @@ def test_t2_dielectric_breakdown_clamp_prevents_kv_divergence() -> None:
     """Feature #17: Excessive charge in thin HfO2 triggers breakdown clamp rather than kV/nm divergence."""
     import numpy as np
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.charging.poisson import ChargingSolver
     from vsem_eb_ss.materials.library import get_material
 
@@ -79,6 +81,7 @@ def test_t2_dielectric_breakdown_clamp_prevents_kv_divergence() -> None:
 def test_t2_wien_filter_extreme_velocity_ratio_adaptive_dt() -> None:
     """Features #14, #15: Wien filter passes 1 keV PE straight while cleanly deflecting 2 eV SE."""
     import numpy as np
+
     from vsem_eb_ss.core.constants import ELECTRON_MASS_EV_C2, SPEED_OF_LIGHT_NM_NS
     from vsem_eb_ss.fields.em_fields import WienFilterField
     from vsem_eb_ss.fields.lorentz import LorentzPusher
@@ -122,6 +125,7 @@ def test_t2_charging_solver_stability_under_large_charge_chunk() -> None:
     """Feature #16: Large single-step charge chunk (10^4 e) stays numerically finite."""
     import numpy as np
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.charging.poisson import ChargingSolver
 
     solver = ChargingSolver(
@@ -137,6 +141,7 @@ def test_t2_charging_solver_stability_under_large_charge_chunk() -> None:
 def test_t2_acc_controller_overflood_bounds_and_invalid_setpoint() -> None:
     """Feature #19: ACCController clamps extreme surface-potential errors and rejects invalid config."""
     import numpy as np
+
     from vsem_eb_ss.acc.controller import ACCController
 
     acc = ACCController(mode="pid", setpoint_V=0.0, max_E_ext_V_nm=0.05, max_V_ret_V=50.0)

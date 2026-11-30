@@ -202,13 +202,31 @@ class ChargeTransportModel:
 
     def __init__(
         self,
-        grid: Grid3D,
-        material_id_grid: ArrayLike,
-        material_map: Mapping[int, GeoMaterial],
+        grid: Grid3D | None = None,
+        material_id_grid: ArrayLike | None = None,
+        material_map: Mapping[int, GeoMaterial] | None = None,
         capture_rate_nm3_ns: float = 1.0e-2,
         recombination_rate_nm3_ns: float = 1.0e-3,
         fn_barrier_eV: float = 3.1,
+        *,
+        material: GeoMaterial | None = None,
     ) -> None:
+        self.material: GeoMaterial | None = material
+        if grid is None:
+            if material is None:
+                raise TypeError("ChargeTransportModel requires either 'grid' or 'material'")
+            grid = Grid3D(
+                origin_nm=(0.0, 0.0, 0.0),
+                spacing_nm=(1.0, 1.0, 1.0),
+                shape=(1, 1, 1),
+            )
+            material_id_grid = np.zeros((1, 1, 1), dtype=np.int32)
+            material_map = {0: material}
+        if material_id_grid is None or material_map is None:
+            raise TypeError(
+                "ChargeTransportModel requires 'material_id_grid' and 'material_map' when 'grid' is given"
+            )
+
         self.grid = grid
         mid_arr = np.asarray(material_id_grid, dtype=np.int32)
         if mid_arr.shape != grid.shape:
@@ -225,8 +243,11 @@ class ChargeTransportModel:
         self.n_trapped = np.zeros(shape, dtype=np.float64)
         self.p_trapped = np.zeros(shape, dtype=np.float64)
         self.energy_dep_eV_accum = np.zeros(shape, dtype=np.float64)
+        self._refresh_material_properties()
 
-        # Precompute per-cell static material properties
+    def _refresh_material_properties(self) -> None:
+        """Precompute per-cell static material property arrays from ``material_id_grid``."""
+        shape = self.grid.shape
         self._density_g_cm3 = np.zeros(shape, dtype=np.float64)
         self._trap_density_nm3 = np.zeros(shape, dtype=np.float64)
         self._eh_pair_energy_eV = np.zeros(shape, dtype=np.float64)
@@ -249,6 +270,25 @@ class ChargeTransportModel:
             self._is_vacuum[mask] = mat.category == MaterialCategory.VACUUM
             if mat.category == MaterialCategory.INSULATOR and mat.polaron_C_nm_inv > 0.0:
                 self._polaron_trap_frac[mask] = min(0.5, 1.0 - math.exp(-mat.polaron_C_nm_inv * 0.5))
+
+    def srh_detrapping_rate_s(
+        self,
+        temperature_K: float = 300.0,
+        e_field_V_nm: float = 0.0,
+    ) -> float:
+        """Return Poole-Frenkel-assisted Arrhenius SRH detrapping rate in s^-1."""
+        mat = self.material
+        if mat is None:
+            for m in self.material_map.values():
+                if m.category != MaterialCategory.VACUUM:
+                    mat = m
+                    break
+        if mat is None:
+            return 0.0
+        return 1.0e9 * mat.arrhenius_detrapping_rate_ns_inv(
+            temperature_K=float(temperature_K),
+            e_field_V_nm=float(e_field_V_nm),
+        )
 
     def net_charge_density_e_nm3(self) -> np.ndarray:
         """Return total volumetric charge density ``(p_free + p_trapped) - (n_free + n_trapped)`` in ``e / nm^3``."""

@@ -23,6 +23,7 @@ def test_t4_scenario2_har_sio2_contact_hole_charging_and_acc(etd_se_config: dict
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.acc.controller import ACCController
     from vsem_eb_ss.charging.poisson import ChargingSolver
     from vsem_eb_ss.detectors.etd import ETDDetector

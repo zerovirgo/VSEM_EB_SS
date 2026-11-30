@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -152,8 +153,21 @@ class ETDConfig:
 class EverhartThornleyDetector(DetectorBase):
     """Physical Everhart-Thornley SE/BSE detector model."""
 
-    def __init__(self, config: ETDConfig | None = None) -> None:
-        self.config = config if config is not None else ETDConfig()
+    def __init__(self, config: ETDConfig | None = None, **kwargs: Any) -> None:
+        if config is None and kwargs:
+            cfg_kwargs: dict[str, Any] = dict(kwargs)
+            if "V_grid_V" in cfg_kwargs:
+                cfg_kwargs.setdefault("grid_bias_V", cfg_kwargs.pop("V_grid_V"))
+            if "V_scint_V" in cfg_kwargs:
+                cfg_kwargs.setdefault("post_accel_V", cfg_kwargs.pop("V_scint_V"))
+            if "E_dead_eV" in cfg_kwargs:
+                cfg_kwargs.setdefault("al_threshold_eV", cfg_kwargs.pop("E_dead_eV"))
+            adc_bits = cfg_kwargs.pop("adc_bits", None)
+            if adc_bits is not None and int(adc_bits) <= 0:
+                raise ValueError(f"adc_bits must be positive, got {adc_bits}")
+            self.config = ETDConfig(**cfg_kwargs)
+        else:
+            self.config = config if config is not None else ETDConfig()
         super().__init__(detector_id=self.config.detector_id, name=self.config.name)
 
     def grid_collection_probability(self, energy_eV: float, species: ParticleSpecies) -> float:
@@ -254,6 +268,7 @@ class EverhartThornleyDetector(DetectorBase):
             collected_hits,
             dead_time_ns=cfg.dead_time_ns,
             mode=cfg.dead_time_mode,
+            scan_config=scan_config,
         )
 
         # 3. Post-acceleration, Al dead layer, scintillator + PMT cascade
@@ -334,8 +349,11 @@ class EverhartThornleyDetector(DetectorBase):
         )
 
 
+ETDDetector = EverhartThornleyDetector
+
 __all__ = [
     "ETDConfig",
+    "ETDDetector",
     "EverhartThornleyDetector",
     "SCINTILLATOR_DB",
     "al_dead_layer_threshold_eV",

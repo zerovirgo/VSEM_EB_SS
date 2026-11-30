@@ -17,7 +17,7 @@ from vsem_eb_ss.core.constants import (
 from vsem_eb_ss.fields.em_fields import GridPotentialEField
 from vsem_eb_ss.geometry.navigator import Navigator
 from vsem_eb_ss.geometry.volume import GeoManager
-from vsem_eb_ss.materials import GeoMaterial, MaterialCategory
+from vsem_eb_ss.materials import VACUUM, GeoMaterial, MaterialCategory, get_material
 
 
 def se_yield_modulation(
@@ -158,17 +158,118 @@ class CCVCModel:
         return self.surface_potential_V
 
 
+class VoltageContrastModel:
+    """Analytical PVC, AVC, and transient CCVC voltage-contrast helper model."""
+
+    def __init__(self, work_function_eV: float = 4.5) -> None:
+        if work_function_eV <= 0.0:
+            raise ValueError(f"work_function_eV must be > 0, got {work_function_eV}")
+        self.work_function_eV = float(work_function_eV)
+
+    def se_escape_fraction(
+        self,
+        surface_potential_V: float | np.ndarray,
+        extractor_field_V_nm: float | np.ndarray = 0.0,
+    ) -> float | np.ndarray:
+        """Passive Voltage Contrast (PVC) Chung-Everhart SE escape modulation factor."""
+        return se_yield_modulation(
+            surface_potential_V=surface_potential_V,
+            work_function_eV=self.work_function_eV,
+            e_field_V_nm=extractor_field_V_nm,
+        )
+
+    def avc_energy_shift_eV(self, bias_V: float) -> float:
+        """Active Voltage Contrast (AVC) SE kinetic energy shift (``-e * V_bias`` in eV)."""
+        return -float(bias_V)
+
+    def ccvc_transient_voltage_V(
+        self,
+        injected_charge_C: float,
+        capacitance_F: float,
+        dwell_ns: float,
+        R_leak_ohm: float = math.inf,
+    ) -> float:
+        """Transient Capacitive Coupling Voltage Contrast (CCVC) node voltage change (V)."""
+        c_val = float(capacitance_F)
+        if c_val <= 0.0:
+            raise ValueError(f"capacitance_F must be > 0, got {capacitance_F}")
+        t_s = max(float(dwell_ns), 0.0) * 1.0e-9
+        dv0 = float(injected_charge_C) / c_val
+        r_val = float(R_leak_ohm)
+        if not math.isfinite(r_val) or r_val <= 0.0 or t_s == 0.0:
+            return dv0
+        tau_s = r_val * c_val
+        x = t_s / tau_s
+        if x < 1.0e-6:
+            return dv0 * (1.0 - 0.5 * x)
+        if x > 700.0:
+            return dv0 / x
+        return dv0 * (1.0 - math.exp(-x)) / x
+
+
 class ChargingSolver:
     """Unified 3D dynamic charging, PVC/AVC, and EM-field coupling solver."""
 
     def __init__(
         self,
-        grid: Grid3D,
-        poisson_solver: PoissonSolver3D,
-        transport_model: ChargeTransportModel,
+        grid: Grid3D | None = None,
+        poisson_solver: PoissonSolver3D | None = None,
+        transport_model: ChargeTransportModel | None = None,
         conductor_masks: Mapping[int, np.ndarray] | None = None,
         conductor_id_by_name: Mapping[str, int] | None = None,
+        *,
+        grid_shape: tuple[int, int, int] | None = None,
+        domain_min_nm: tuple[float, float, float] | None = None,
+        domain_max_nm: tuple[float, float, float] | None = None,
+        domain_bcs: DomainBCs | None = None,
+        dielectric_material: GeoMaterial | str = "SiO2",
     ) -> None:
+        self._standalone_mode = False
+        if grid is None:
+            if grid_shape is None or domain_min_nm is None or domain_max_nm is None:
+                raise TypeError(
+                    "ChargingSolver requires either (grid, poisson_solver, transport_model) "
+                    "or (grid_shape, domain_min_nm, domain_max_nm)."
+                )
+            shp = (int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2]))
+            dmin = np.asarray(domain_min_nm, dtype=np.float64)
+            dmax = np.asarray(domain_max_nm, dtype=np.float64)
+            if dmin.shape != (3,) or dmax.shape != (3,):
+                raise ValueError("domain_min_nm and domain_max_nm must have length 3")
+            if np.any(dmax <= dmin):
+                raise ValueError("domain_max_nm must exceed domain_min_nm along all axes")
+            sp = tuple(float((dmax[i] - dmin[i]) / shp[i]) for i in range(3))
+            orig = tuple(float(dmin[i] + 0.5 * sp[i]) for i in range(3))
+            grid = Grid3D(origin_nm=orig, spacing_nm=sp, shape=shp)
+
+            dir_mask = np.zeros(shp, dtype=bool)
+            dir_mask[:, :, 0] = True
+            dir_mask[:, :, -1] = True
+            dir_vals = np.zeros(shp, dtype=np.float64)
+
+            poisson_solver = PoissonSolver3D(
+                grid=grid,
+                eps_r=np.ones(shp, dtype=np.float64),
+                domain_bcs=domain_bcs,
+                dirichlet_mask=dir_mask,
+                dirichlet_values_V=dir_vals,
+            )
+            diel_mat = (
+                dielectric_material
+                if isinstance(dielectric_material, GeoMaterial)
+                else get_material(dielectric_material)
+            )
+            transport_model = ChargeTransportModel(
+                grid=grid,
+                material_id_grid=np.zeros(shp, dtype=np.int32),
+                material_map={0: VACUUM, 1: diel_mat},
+            )
+            self._standalone_mode = True
+        elif poisson_solver is None or transport_model is None:
+            raise TypeError(
+                "ChargingSolver requires poisson_solver and transport_model when grid is provided."
+            )
+
         self.grid = grid
         self.poisson_solver = poisson_solver
         self.transport_model = transport_model
@@ -186,6 +287,55 @@ class ChargingSolver:
             else {}
         )
         self._charging_field: GridPotentialEField | None = None
+
+    def set_permittivity(self, eps_r: ArrayLike) -> None:
+        """Update the 3D relative permittivity grid and refresh dielectric cell flags."""
+        arr = np.asarray(eps_r, dtype=np.float64)
+        if arr.shape != self.grid.shape:
+            raise ValueError(f"eps_r shape {arr.shape} != grid.shape {self.grid.shape}")
+        if np.any(arr <= 0.0) or not np.all(np.isfinite(arr)):
+            raise ValueError("eps_r must be strictly positive and finite everywhere")
+        self.poisson_solver.eps_r = arr.copy()
+        self.poisson_solver.invalidate_cache()
+        if self._standalone_mode:
+            mid_grid = np.where(arr > 1.0, 1, 0).astype(np.int32)
+            self.transport_model.material_id_grid = mid_grid
+            self.transport_model._refresh_material_properties()
+
+    def add_floating_conductor(
+        self,
+        mask: ArrayLike,
+        conductor_id: int | None = None,
+        capacitance_F: float = 0.0,
+        ref_V: float = 0.0,
+    ) -> int:
+        """Register a boolean mask as an equipotential floating conductor DOF."""
+        mask_b = np.asarray(mask, dtype=bool)
+        if mask_b.shape != self.grid.shape:
+            raise ValueError(f"mask shape {mask_b.shape} != grid.shape {self.grid.shape}")
+        if not np.any(mask_b):
+            raise ValueError("Floating conductor mask must contain at least one True cell")
+        if conductor_id is None:
+            existing_ids = [
+                0,
+                *self.poisson_solver._floating_id_to_dof.keys(),
+                *self.floating_charges_e.keys(),
+            ]
+            fid = max(existing_ids) + 1
+        else:
+            fid = int(conductor_id)
+            if fid <= 0:
+                raise ValueError(f"Floating conductor_id must be > 0, got {fid}")
+
+        self.poisson_solver.floating_id_grid[mask_b] = fid
+        if capacitance_F > 0.0:
+            self.poisson_solver.floating_capacitance_F[fid] = float(capacitance_F)
+        if ref_V != 0.0:
+            self.poisson_solver.floating_ref_V[fid] = float(ref_V)
+        self.poisson_solver._build_dof_map()
+        self.floating_charges_e.setdefault(fid, 0.0)
+        self._conductor_masks[fid] = mask_b.copy()
+        return fid
 
     @classmethod
     def from_geometry(

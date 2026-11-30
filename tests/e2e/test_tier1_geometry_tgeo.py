@@ -40,6 +40,7 @@ def test_t1_geomanager_volume_node_hierarchy_and_divide() -> None:
 def test_t1_csg_primitives_boolean_composite_and_tessellated_mesh() -> None:
     """Feature #10: CSG primitives, boolean CompositeShape, and TessellatedMesh."""
     import numpy as np
+
     from vsem_eb_ss.geometry.shapes import (
         Box,
         CompositeShape,
@@ -115,6 +116,7 @@ def test_t1_parametric_semiconductor_macros_build_cleanly() -> None:
 def test_t1_physical_chamber_polepiece_and_detector_volumes(chamber_polepiece_etd_geo: Any) -> None:
     """Feature #12: Physical chamber walls, pole piece, and sensitive detector volumes."""
     import numpy as np
+
     from vsem_eb_ss.geometry.navigator import Navigator
 
     gm = chamber_polepiece_etd_geo
@@ -136,6 +138,7 @@ def test_t1_physical_chamber_polepiece_and_detector_volumes(chamber_polepiece_et
 def test_t1_compiled_bvh_locate_find_boundary_and_safety_distance(sio2_on_si_geo: Any) -> None:
     """Feature #13: Compiled BVH locate_point, find_next_boundary, and safety_distance."""
     import numpy as np
+
     from vsem_eb_ss.geometry.navigator import Navigator
 
     compiled = sio2_on_si_geo.compile()

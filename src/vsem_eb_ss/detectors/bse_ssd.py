@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -110,8 +111,27 @@ class BSESSDConfig:
 class SegmentedBSEDetector(DetectorBase):
     """Segmented annular solid-state Si PIN/Schottky BSE detector."""
 
-    def __init__(self, config: BSESSDConfig | None = None) -> None:
-        self.config = config if config is not None else BSESSDConfig()
+    def __init__(self, config: BSESSDConfig | None = None, **kwargs: Any) -> None:
+        if config is None and kwargs:
+            cfg_kwargs: dict[str, Any] = dict(kwargs)
+            if "n_segments" in cfg_kwargs:
+                n_seg = int(cfg_kwargs.pop("n_segments"))
+                n_rings = int(cfg_kwargs.get("n_rings", 1))
+                if n_rings < 1 or n_seg < 1 or n_seg % n_rings != 0:
+                    raise ValueError(
+                        f"n_segments ({n_seg}) must be a positive multiple of n_rings ({n_rings})"
+                    )
+                cfg_kwargs.setdefault("n_quadrants", n_seg // n_rings)
+            if "E_th_eV" in cfg_kwargs:
+                cfg_kwargs.setdefault("dead_layer_threshold_eV", cfg_kwargs.pop("E_th_eV"))
+            if "eh_energy_eV" in cfg_kwargs:
+                cfg_kwargs.setdefault("eh_pair_energy_eV", cfg_kwargs.pop("eh_energy_eV"))
+            adc_bits = cfg_kwargs.pop("adc_bits", None)
+            if adc_bits is not None and int(adc_bits) <= 0:
+                raise ValueError(f"adc_bits must be positive, got {adc_bits}")
+            self.config = BSESSDConfig(**cfg_kwargs)
+        else:
+            self.config = config if config is not None else BSESSDConfig()
         super().__init__(detector_id=self.config.detector_id, name=self.config.name)
 
     @property
@@ -172,6 +192,7 @@ class SegmentedBSEDetector(DetectorBase):
             above_thresh_hits,
             dead_time_ns=cfg.dead_time_ns,
             mode=cfg.dead_time_mode,
+            scan_config=scan_config,
         )
 
         n_hits_arr = np.zeros((ny, nx), dtype=np.int64)
@@ -322,6 +343,10 @@ class SegmentedBSEDetector(DetectorBase):
             v_max_V=self.config.adc_v_max_V,
         )
 
+        synth = self.synthesize_channels(segment_digis) if segment_digis else {}
+        comp_arr = synth.get("BSE_A_plus_B", total_voltage)
+        topo_arr = synth.get("BSE_A_minus_B", np.zeros((ny, nx), dtype=np.float64))
+
         return DetectorDigi(
             detector_id=self.detector_id,
             segment_id=-1,
@@ -346,6 +371,8 @@ class SegmentedBSEDetector(DetectorBase):
                 "below_dead_layer_hits": total_below_dead_layer,
                 "total_input_hits": total_input_hits,
                 "accepted_hits": total_accepted_hits,
+                "comp_A_plus_B": np.asarray(comp_arr, dtype=np.float64).tolist(),
+                "topo_A_minus_B": np.asarray(topo_arr, dtype=np.float64).tolist(),
             },
         )
 
@@ -421,10 +448,13 @@ class SegmentedBSEDetector(DetectorBase):
         return channels
 
 
+SSDBSEDetector = SegmentedBSEDetector
+
 __all__ = [
     "BSESSDConfig",
     "SI_EH_PAIR_ENERGY_EV",
     "SI_FANO_FACTOR",
+    "SSDBSEDetector",
     "SegmentedBSEDetector",
     "si_dead_layer_threshold_eV",
 ]

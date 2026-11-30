@@ -24,6 +24,7 @@ def test_t4_scenario5_cryo_77k_300k_500k_pmma_sio2_charging(etd_se_config: dict[
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.charging.poisson import ChargingSolver
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.materials.library import get_material

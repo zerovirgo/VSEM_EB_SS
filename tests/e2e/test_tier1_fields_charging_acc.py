@@ -15,6 +15,7 @@ pytestmark = pytest.mark.tier1
 def test_t1_composite_em_field_superposition_and_wien_balance() -> None:
     """Feature #14: 3D EM field superposition equals vector sum and satisfies Wien E/B = v_p."""
     import numpy as np
+
     from vsem_eb_ss.core.constants import ELECTRON_MASS_EV_C2, SPEED_OF_LIGHT_NM_NS
     from vsem_eb_ss.fields.em_fields import (
         CompositeEMField,
@@ -51,6 +52,7 @@ def test_t1_composite_em_field_superposition_and_wien_balance() -> None:
 def test_t1_boris_energy_conservation_and_rk45_electrostatic_push() -> None:
     """Feature #15: Relativistic Boris conserves energy in pure B; RK45 obeys work-energy in pure E."""
     import numpy as np
+
     from vsem_eb_ss.core.constants import ELECTRON_MASS_EV_C2, SPEED_OF_LIGHT_NM_NS
     from vsem_eb_ss.fields.em_fields import UniformElectricField, UniformMagneticField
     from vsem_eb_ss.fields.lorentz import LorentzPusher
@@ -97,6 +99,7 @@ def test_t1_poisson_3d_heterogeneous_dirichlet_and_floating_conductor() -> None:
     """Feature #16: 3D heterogeneous Poisson solver enforces Dirichlet & floating conductor BCs."""
     import numpy as np
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.charging.poisson import ChargingSolver
 
     solver = ChargingSolver(

@@ -742,10 +742,38 @@ def save_png(
     return out
 
 
+def export_sem_tiff16(
+    sem_image: SEMImage | np.ndarray,
+    channel: str | None,
+    output_path: str | Path,
+    **kwargs: Any,
+) -> Path:
+    """Export a :class:`SEMImage` channel as a lossless 16-bit TIFF."""
+    return save_tiff16(sem_image, output_path, channel=channel, **kwargs)
+
+
+def export_sem_png(
+    sem_image: SEMImage | np.ndarray,
+    channel: str | None,
+    output_path: str | Path,
+    *,
+    annotated: bool = True,
+    dpi: int = 150,
+    **kwargs: Any,
+) -> Path:
+    """Export a :class:`SEMImage` channel as an annotated or raw lossless PNG."""
+    if annotated:
+        fig = plot_sem_image(sem_image, channel=channel, **kwargs)
+        return save_figure(fig, output_path, dpi=dpi)
+    return save_png(sem_image, output_path, channel=channel, **kwargs)
+
+
 __all__ = [
     "LUT_COLORMAPS",
     "ScaleBarSpec",
     "compute_scale_bar",
+    "export_sem_png",
+    "export_sem_tiff16",
     "format_sem_metadata",
     "plot_multichannel_sem",
     "plot_sem_image",

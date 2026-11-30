@@ -263,6 +263,10 @@ class GeoVolume:
         transform_4x4: ArrayLike | None = None,
         name: str | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        copy_number: int | None = None,
+        translation: tuple[float, float, float] | None = None,
+        rotation_deg: tuple[float, float, float] | None = None,
     ) -> GeoNode:
         """Attach ``daughter_volume`` inside ``self`` with immediate cycle protection."""
         if not isinstance(daughter_volume, GeoVolume):
@@ -275,13 +279,19 @@ class GeoVolume:
                 f"as daughter of '{self.name}'"
             )
 
-        cid = int(copy_id)
+        cid = int(copy_number) if copy_number is not None else int(copy_id)
         for existing in self.daughters:
             if existing.volume.name == daughter_volume.name and existing.copy_id == cid:
                 raise ValueError(
                     f"Duplicate daughter placement ({daughter_volume.name!r}, copy_id={cid}) "
                     f"in volume {self.name!r}"
                 )
+
+        if transform_4x4 is None and (translation is not None or rotation_deg is not None):
+            transform_4x4 = compose_transform(
+                translation=translation if translation is not None else (0.0, 0.0, 0.0),
+                rotation_deg=rotation_deg if rotation_deg is not None else (0.0, 0.0, 0.0),
+            )
 
         node = GeoNode(
             volume=daughter_volume,
@@ -297,16 +307,18 @@ class GeoVolume:
 
     def divide(
         self,
-        axis: str | int,
-        n_divisions: int,
+        axis_or_name: str | int | None = None,
+        n_divisions: int | None = None,
         name_prefix: str | None = None,
         medium: GeoMedium | None = None,
+        *,
+        axis: str | int | None = None,
     ) -> list[GeoNode]:
-        """Subdivide ``self`` along ``axis`` into ``n_divisions`` contiguous daughter nodes."""
-        n = int(n_divisions)
-        if n < 1:
-            raise ValueError(f"n_divisions must be >= 1, got {n}")
+        """Subdivide ``self`` along ``axis`` into ``n_divisions`` contiguous daughter nodes.
 
+        Supports both ``divide(axis, n_divisions, name_prefix=..., medium=...)`` and
+        ROOT-style ``divide(name_prefix, axis=..., n_divisions=...)``.
+        """
         axis_map: dict[str | int, str] = {
             0: "x",
             1: "y",
@@ -320,11 +332,39 @@ class GeoVolume:
             "phi": "phi",
             "PHI": "phi",
         }
-        if axis not in axis_map:
-            raise ValueError(f"Unsupported divide axis {axis!r}; expected x/y/z/0/1/2/phi")
-        ax = axis_map[axis]
+        resolved_name_prefix = name_prefix
+        resolved_axis: str | int | None
+        resolved_n = n_divisions
+
+        if axis is not None:
+            resolved_axis = axis
+            if isinstance(axis_or_name, str) and resolved_name_prefix is None:
+                resolved_name_prefix = axis_or_name
+        elif (
+            isinstance(axis_or_name, str)
+            and axis_or_name not in axis_map
+            and n_divisions in axis_map
+            and isinstance(name_prefix, int)
+        ):
+            resolved_name_prefix = axis_or_name
+            resolved_axis = n_divisions
+            resolved_n = name_prefix
+        else:
+            resolved_axis = axis_or_name
+
+        if resolved_n is None:
+            raise TypeError("divide() requires 'n_divisions'")
+        n = int(resolved_n)
+        if n < 1:
+            raise ValueError(f"n_divisions must be >= 1, got {n}")
+
+        if resolved_axis not in axis_map:
+            raise ValueError(
+                f"Unsupported divide axis {resolved_axis!r}; expected x/y/z/0/1/2/phi"
+            )
+        ax = axis_map[resolved_axis]
         med = medium if medium is not None else self.medium
-        prefix = name_prefix if name_prefix is not None else f"{self.name}_{ax}"
+        prefix = resolved_name_prefix if resolved_name_prefix is not None else f"{self.name}_{ax}"
 
         nodes: list[GeoNode] = []
         if isinstance(self.shape, Box) and ax in ("x", "y", "z"):
@@ -479,6 +519,13 @@ def _node_bbox_in_parent(child: GeoNode) -> tuple[np.ndarray, np.ndarray]:
 # ---------------------------------------------------------------------------
 
 
+class _MediumRegistry(dict[int, GeoMedium]):
+    """Dict mapping ``medium_id -> GeoMedium`` whose ``__iter__`` yields ``GeoMedium`` values."""
+
+    def __iter__(self) -> Iterator[GeoMedium]:  # type: ignore[override]
+        return iter(self.values())
+
+
 class GeoManager:
     """ROOT ``TGeoManager``-inspired scene manager owning materials, media, and volume tree."""
 
@@ -487,7 +534,7 @@ class GeoManager:
         self.top_volume: GeoVolume | None = None
         self.top_node: GeoNode | None = None
         self.materials: dict[str, GeoMaterial] = {}
-        self.media: dict[int, GeoMedium] = {}
+        self.media: dict[int, GeoMedium] = _MediumRegistry()
         self._next_medium_id: int = 1
 
     def register_material(self, material: GeoMaterial) -> GeoMaterial:
@@ -503,6 +550,12 @@ class GeoManager:
 
     def register_medium(self, medium: GeoMedium) -> GeoMedium:
         self.register_material(medium.material)
+        existing = self.media.get(medium.medium_id)
+        if existing is not None and existing is not medium and getattr(medium, "_auto_medium_id", False):
+            mid = self._next_medium_id
+            while mid in self.media:
+                mid += 1
+            medium.medium_id = mid
         self.media[medium.medium_id] = medium
         if medium.medium_id >= self._next_medium_id:
             self._next_medium_id = medium.medium_id + 1
@@ -604,6 +657,10 @@ class GeoManager:
             extra_meta=None,
         )
         return self.top_node
+
+    def close_geometry(self) -> GeoNode:
+        """ROOT TGeoManager::CloseGeometry equivalent: rebuild tree and register all media."""
+        return self.rebuild_tree()
 
     def get_all_nodes(self) -> list[GeoNode]:
         if self.top_volume is None:

@@ -822,11 +822,17 @@ class Tube(GeoShape):
     def __init__(
         self,
         r_max: float,
-        dz: float,
+        dz: float | None = None,
         r_min: float = 0.0,
         phi_min_deg: float = 0.0,
         phi_max_deg: float = 360.0,
+        *,
+        hz: float | None = None,
     ) -> None:
+        if dz is None:
+            if hz is None:
+                raise TypeError("Tube requires either 'dz' or 'hz'")
+            dz = 2.0 * float(hz)
         rmax, rmin, dz_f = float(r_max), float(r_min), float(dz)
         pmin, pmax = float(phi_min_deg), float(phi_max_deg)
         if not all(math.isfinite(x) for x in (rmax, rmin, dz_f, pmin, pmax)):
@@ -1008,14 +1014,32 @@ class Cone(GeoShape):
 
     def __init__(
         self,
-        r_bot: float,
-        r_top: float,
-        dz: float,
+        r_bot: float | None = None,
+        r_top: float | None = None,
+        dz: float | None = None,
         r_in_bot: float = 0.0,
         r_in_top: float = 0.0,
         phi_min_deg: float = 0.0,
         phi_max_deg: float = 360.0,
+        *,
+        r_min1: float | None = None,
+        r_max1: float | None = None,
+        r_min2: float | None = None,
+        r_max2: float | None = None,
+        hz: float | None = None,
     ) -> None:
+        if r_bot is None and r_max1 is not None:
+            r_bot = r_max1
+        if r_top is None and r_max2 is not None:
+            r_top = r_max2
+        if r_min1 is not None:
+            r_in_bot = r_min1
+        if r_min2 is not None:
+            r_in_top = r_min2
+        if dz is None and hz is not None:
+            dz = 2.0 * float(hz)
+        if r_bot is None or r_top is None or dz is None:
+            raise TypeError("Cone requires r_bot/r_max1, r_top/r_max2, and dz/hz")
         rb, rt, dz_f = float(r_bot), float(r_top), float(dz)
         rib, rit = float(r_in_bot), float(r_in_top)
         pmin, pmax = float(phi_min_deg), float(phi_max_deg)
@@ -1209,7 +1233,20 @@ class Cone(GeoShape):
 class ExtrudedPolygon(GeoShape):
     """Simple 2D polygon (convex or non-convex) extruded symmetrically along Z (``[-dz/2, +dz/2]``)."""
 
-    def __init__(self, vertices_2d: ArrayLike, dz: float) -> None:
+    def __init__(
+        self,
+        vertices_2d: ArrayLike | None = None,
+        dz: float | None = None,
+        *,
+        vertices_xy: ArrayLike | None = None,
+        hz: float | None = None,
+    ) -> None:
+        if vertices_2d is None and vertices_xy is not None:
+            vertices_2d = vertices_xy
+        if dz is None and hz is not None:
+            dz = 2.0 * float(hz)
+        if vertices_2d is None or dz is None:
+            raise TypeError("ExtrudedPolygon requires vertices_2d/vertices_xy and dz/hz")
         dz_f = float(dz)
         if not math.isfinite(dz_f) or dz_f <= 0.0:
             raise ValueError(f"ExtrudedPolygon dz must be positive and finite, got {dz_f}")
@@ -2109,6 +2146,33 @@ class CompositeShape(GeoShape):
         self._normal_mat_r = self._inv_rot_r.T
         svals = np.linalg.svd(self._rot_r, compute_uv=False)
         self._min_sv = float(np.min(svals))
+
+    @classmethod
+    def union(
+        cls,
+        left: GeoShape,
+        right: GeoShape,
+        right_transform: ArrayLike | None = None,
+    ) -> CompositeShape:
+        return cls(left, right, BoolOp.UNION, right_transform=right_transform)
+
+    @classmethod
+    def subtract(
+        cls,
+        left: GeoShape,
+        right: GeoShape,
+        right_transform: ArrayLike | None = None,
+    ) -> CompositeShape:
+        return cls(left, right, BoolOp.SUBTRACTION, right_transform=right_transform)
+
+    @classmethod
+    def intersect(
+        cls,
+        left: GeoShape,
+        right: GeoShape,
+        right_transform: ArrayLike | None = None,
+    ) -> CompositeShape:
+        return cls(left, right, BoolOp.INTERSECTION, right_transform=right_transform)
 
     def _to_right_point(self, p: np.ndarray) -> np.ndarray:
         return self._inv_rot_r @ (p - self._trans_r)

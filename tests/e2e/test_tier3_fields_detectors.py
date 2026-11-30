@@ -22,6 +22,7 @@ def test_t3_immersion_inlens_retarding_filter_voltage_contrast(
     """Pair 4a: Immersion extraction + In-Lens retarding filter resolves +5 V biased vs 0 V grounded pad."""
     import numpy as np
     from tests.e2e.helpers import make_primary_events
+
     from vsem_eb_ss.detectors.inlens import InLensDetector
     from vsem_eb_ss.fields.em_fields import (
         CompositeEMField,
@@ -73,6 +74,7 @@ def test_t3_wien_bandpass_filter_separates_shifted_se_spectra(
 ) -> None:
     """Pair 4b: Wien band-pass energy sweep tracks specimen-bias shifted SE energy spectra."""
     from tests.e2e.helpers import make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.inlens import InLensDetector
 
@@ -100,6 +102,7 @@ def test_t3_chamber_polepiece_se3_generation_and_etd_grid_bias(
 ) -> None:
     """Pair 5: High-Z Au target in real chamber generates physical SE3; ETD grid bias separates SE3 vs BSE."""
     from tests.e2e.helpers import assert_valid_genealogy, make_primary_events
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.transport.engine import TransportEngine

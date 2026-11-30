@@ -16,11 +16,13 @@ from vsem_eb_ss.detectors.bse_ssd import (
     SI_FANO_FACTOR,
     BSESSDConfig,
     SegmentedBSEDetector,
+    SSDBSEDetector,
     si_dead_layer_threshold_eV,
 )
 from vsem_eb_ss.detectors.etd import (
     SCINTILLATOR_DB,
     ETDConfig,
+    ETDDetector,
     EverhartThornleyDetector,
     al_dead_layer_threshold_eV,
 )
@@ -34,12 +36,14 @@ __all__ = [
     "BSESSDConfig",
     "DetectorBase",
     "ETDConfig",
+    "ETDDetector",
     "EverhartThornleyDetector",
     "InLensConfig",
     "InLensDetector",
     "SCINTILLATOR_DB",
     "SI_EH_PAIR_ENERGY_EV",
     "SI_FANO_FACTOR",
+    "SSDBSEDetector",
     "SegmentedBSEDetector",
     "SensitiveDetector",
     "al_dead_layer_threshold_eV",

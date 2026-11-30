@@ -642,14 +642,118 @@ def export_geometry_per_volume(
     return exported
 
 
+def export_geometry_meshes(
+    geometry: Any,
+    output_path: str | Path,
+    **kwargs: Any,
+) -> Path:
+    """Export 3D geometry meshes (`.stl`, `.obj`, `.glb`, `.vtp`, `.html`) via :func:`export_scene`."""
+    return export_scene(geometry, output_path, **kwargs)
+
+
+def export_trajectories_vtp(
+    tracks: Sequence[Any],
+    output_path: str | Path,
+    *,
+    max_tracks: int = 500,
+    max_points_per_track: int = 200,
+) -> Path:
+    """Export 3D particle trajectories as VTK XML PolyData (``.vtp``) polylines."""
+    from vsem_eb_ss.viz.scene3d import decimate_trajectory
+
+    valid_tracks: list[Any] = []
+    for trk in tracks:
+        pts_raw = getattr(trk, "traj_pos_nm", None)
+        if pts_raw is None:
+            continue
+        pts = np.asarray(pts_raw, dtype=np.float64)
+        if pts.ndim == 2 and pts.shape[1] == 3 and pts.shape[0] >= 2:
+            valid_tracks.append(trk)
+
+    if max_tracks > 0 and len(valid_tracks) > max_tracks:
+        idx = np.unique(np.linspace(0, len(valid_tracks) - 1, max_tracks, dtype=np.int64))
+        valid_tracks = [valid_tracks[int(i)] for i in idx]
+
+    all_pts: list[np.ndarray] = []
+    all_en: list[np.ndarray] = []
+    all_tm: list[np.ndarray] = []
+    lines: list[list[int]] = []
+    track_ids: list[int] = []
+    species_ids: list[int] = []
+    generations: list[int] = []
+
+    offset = 0
+    for trk in valid_tracks:
+        pts_full = np.asarray(trk.traj_pos_nm, dtype=np.float64)
+        n_full = pts_full.shape[0]
+        if max_points_per_track > 0 and n_full > max_points_per_track:
+            sample_idx = np.unique(
+                np.linspace(0, n_full - 1, max_points_per_track, dtype=np.int64)
+            )
+            pts = decimate_trajectory(pts_full, max_points=max_points_per_track)
+            if len(pts) != len(sample_idx):
+                sample_idx = np.unique(np.linspace(0, n_full - 1, len(pts), dtype=np.int64))
+        else:
+            pts = pts_full
+            sample_idx = np.arange(n_full, dtype=np.int64)
+
+        n_pts = int(pts.shape[0])
+        all_pts.append(pts)
+        lines.append(list(range(offset, offset + n_pts)))
+        offset += n_pts
+
+        raw_en = getattr(trk, "traj_energy_eV", None)
+        if raw_en is not None and len(raw_en) == n_full:
+            all_en.append(np.asarray(raw_en, dtype=np.float64)[sample_idx])
+        else:
+            all_en.append(np.full(n_pts, float(getattr(trk, "initial_energy_eV", 0.0)), dtype=np.float64))
+
+        raw_tm = getattr(trk, "traj_time_ns", None)
+        if raw_tm is not None and len(raw_tm) == n_full:
+            all_tm.append(np.asarray(raw_tm, dtype=np.float64)[sample_idx])
+        else:
+            all_tm.append(np.zeros(n_pts, dtype=np.float64))
+
+        track_ids.append(int(getattr(trk, "track_id", 0)))
+        species_ids.append(int(getattr(trk, "species", 0)))
+        generations.append(int(getattr(trk, "generation", 0)))
+
+    if all_pts:
+        vertices = np.vstack(all_pts)
+        point_data = {
+            "energy_eV": np.concatenate(all_en),
+            "time_ns": np.concatenate(all_tm),
+        }
+        cell_data = {
+            "track_id": np.asarray(track_ids, dtype=np.int32),
+            "species": np.asarray(species_ids, dtype=np.int32),
+            "generation": np.asarray(generations, dtype=np.int32),
+        }
+    else:
+        vertices = np.empty((0, 3), dtype=np.float64)
+        point_data = None
+        cell_data = None
+
+    return write_vtp_polydata(
+        output_path,
+        vertices=vertices,
+        faces=None,
+        lines=lines,
+        point_data=point_data,
+        cell_data=cell_data,
+    )
+
+
 __all__ = [
     "SUPPORTED_EXPORT_FORMATS",
+    "export_geometry_meshes",
     "export_geometry_per_volume",
     "export_glb",
     "export_html",
     "export_obj",
     "export_scene",
     "export_stl",
+    "export_trajectories_vtp",
     "export_vtp",
     "write_vtp_polydata",
 ]

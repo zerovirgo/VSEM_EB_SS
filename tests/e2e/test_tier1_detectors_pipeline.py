@@ -22,6 +22,7 @@ def test_t1_etd_positive_grid_scintillator_pmt_and_adc_digitization(
     """Feature #24: ETD positive-grid SE collection, YAG:Ce vs P47 yield, PMT, and 16-bit ADC."""
     import numpy as np
     from tests.e2e.helpers import assert_finite, make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.etd import ETDDetector
 
@@ -55,6 +56,7 @@ def test_t1_inlens_ttl_immersion_extraction_and_energy_filters(
 ) -> None:
     """Feature #25: In-Lens/TTL SE3 rejection, retarding high-pass, and Wien band-pass filtering."""
     from tests.e2e.helpers import make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.inlens import InLensDetector
 
@@ -87,6 +89,7 @@ def test_t1_segmented_ssd_bse_4quadrant_fano_and_ab_channels(
     """Feature #26: 4-quadrant annular SSD-BSE compositional A+B, topographic A-B, and Fano noise."""
     import numpy as np
     from tests.e2e.helpers import make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.bse_ssd import SSDBSEDetector
 
@@ -121,6 +124,7 @@ def test_t1_cmssw_5stage_pipeline_run_all_and_snr_dqe(
 ) -> None:
     """Feature #27: End-to-end CMSSW 5-stage pipeline produces SEMImage with finite SNR & DQE."""
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.pipeline.runner import PipelineConfig, SimulationPipeline
 
@@ -195,6 +199,7 @@ def test_t1_columnar_io_roundtrip_root_hdf5_and_parquet(
     import numpy as np
     import pyarrow.parquet as pq
     import uproot
+
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.pipeline.io import load_root, save_hdf5, save_parquet, save_root
     from vsem_eb_ss.pipeline.runner import PipelineConfig, SimulationPipeline

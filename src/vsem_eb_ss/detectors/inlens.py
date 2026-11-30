@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -150,8 +151,45 @@ class InLensConfig:
 class InLensDetector(DetectorBase):
     """Physical In-Lens / TTL SE detector with retarding high-pass & Wien band-pass filters."""
 
-    def __init__(self, config: InLensConfig | None = None) -> None:
-        self.config = config if config is not None else InLensConfig()
+    def __init__(self, config: InLensConfig | None = None, **kwargs: Any) -> None:
+        if config is None and kwargs:
+            cfg_kwargs: dict[str, Any] = dict(kwargs)
+            if "V_ret_V" in cfg_kwargs:
+                cfg_kwargs.setdefault("retarding_grid_V", cfg_kwargs.pop("V_ret_V"))
+            if "E_pass_eV" in cfg_kwargs:
+                cfg_kwargs.setdefault("wien_center_eV", cfg_kwargs.pop("E_pass_eV"))
+            if "E_width_eV" in cfg_kwargs:
+                cfg_kwargs.setdefault("wien_fwhm_eV", cfg_kwargs.pop("E_width_eV"))
+            extraction_mode = cfg_kwargs.pop("extraction_mode", None)
+            if extraction_mode is not None:
+                mode_ext = str(extraction_mode).strip().lower()
+                if mode_ext in ("immersion", "ttl"):
+                    cfg_kwargs.setdefault("reject_se3", True)
+                elif mode_ext in ("none", "field_free"):
+                    cfg_kwargs.setdefault("reject_se3", False)
+                else:
+                    raise ValueError(f"Unknown extraction_mode {extraction_mode!r}")
+            filter_mode = cfg_kwargs.pop("filter_mode", None)
+            if filter_mode is not None:
+                mode_flt = str(filter_mode).strip().lower()
+                if mode_flt == "retarding":
+                    cfg_kwargs["wien_enabled"] = False
+                elif mode_flt == "wien":
+                    cfg_kwargs["wien_enabled"] = True
+                    cfg_kwargs["retarding_grid_V"] = 0.0
+                elif mode_flt == "both":
+                    cfg_kwargs["wien_enabled"] = True
+                elif mode_flt == "none":
+                    cfg_kwargs["wien_enabled"] = False
+                    cfg_kwargs["retarding_grid_V"] = 0.0
+                else:
+                    raise ValueError(f"Unknown filter_mode {filter_mode!r}")
+            adc_bits = cfg_kwargs.pop("adc_bits", None)
+            if adc_bits is not None and int(adc_bits) <= 0:
+                raise ValueError(f"adc_bits must be positive, got {adc_bits}")
+            self.config = InLensConfig(**cfg_kwargs)
+        else:
+            self.config = config if config is not None else InLensConfig()
         super().__init__(detector_id=self.config.detector_id, name=self.config.name)
 
     @property
@@ -250,6 +288,7 @@ class InLensDetector(DetectorBase):
             collected_hits,
             dead_time_ns=cfg.dead_time_ns,
             mode=cfg.dead_time_mode,
+            scan_config=scan_config,
         )
 
         n_hits_arr = np.zeros((ny, nx), dtype=np.int64)

@@ -17,6 +17,7 @@ pytestmark = pytest.mark.tier3
 def _build_sio2_charging_setup() -> tuple[Any, Any]:
     """Construct compact 200 nm SiO2 on grounded Si wafer + 16x16x16 ChargingSolver."""
     from tests.e2e.helpers import build_layered_wafer_geometry
+
     from vsem_eb_ss.charging.poisson import ChargingSolver
 
     geo = build_layered_wafer_geometry(
@@ -42,6 +43,7 @@ def test_t3_charging_acc_interleaved_reduces_surface_potential(rng: Any) -> None
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.acc.controller import ACCController
     from vsem_eb_ss.beam.scanner import ScanGenerator
     from vsem_eb_ss.transport.engine import TransportEngine
@@ -83,6 +85,7 @@ def test_t3_charging_acc_pid_and_flood_stabilize_se_signal(rng: Any) -> None:
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.acc.controller import ACCController
     from vsem_eb_ss.beam.scanner import ScanGenerator
     from vsem_eb_ss.core.schema import ParticleSpecies
@@ -130,6 +133,7 @@ def test_t3_temperature_77k_300k_500k_charging_trend(rng: Any) -> None:
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.beam.scanner import ScanGenerator
     from vsem_eb_ss.materials.library import get_material
     from vsem_eb_ss.transport.engine import TransportEngine
@@ -168,6 +172,7 @@ def test_t3_scan_pattern_leapfrog_vs_raster_dynamic_charging() -> None:
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.beam.scanner import ScanGenerator
     from vsem_eb_ss.transport.engine import TransportEngine
 
@@ -215,6 +220,7 @@ def test_t3_scan_pattern_interlaced_vs_raster_local_peak_potential() -> None:
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.beam.scanner import ScanGenerator
     from vsem_eb_ss.transport.engine import TransportEngine
 

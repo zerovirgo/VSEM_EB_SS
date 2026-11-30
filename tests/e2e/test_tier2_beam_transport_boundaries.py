@@ -19,6 +19,7 @@ def test_t2_pixel_size_extremes_0p1nm_vs_10nm_oversampling_dose(rng: Any) -> Non
     """Features #20, #21: 0.1 nm/px vs 10 nm/px span 0.7 vs 70 nm with 10^4x areal dose ratio."""
     import numpy as np
     from tests.e2e.helpers import make_beam_config, make_scan_config
+
     from vsem_eb_ss.beam.scanner import ScanGenerator
 
     beam = make_beam_config(energy_eV=1000.0, beam_current_pA=100.0, probe_diameter_nm=0.0)
@@ -41,7 +42,9 @@ def test_t2_pixel_size_extremes_0p1nm_vs_10nm_oversampling_dose(rng: Any) -> Non
 def test_t2_high_speed_ebi_800mhz_low_current_poisson_zero_pixels(rng: Any) -> None:
     """Feature #21: 800 MHz EBI (1.25 ns dwell) at 100 pA produces genuine Poisson 0-electron pixels."""
     from collections import Counter
+
     from tests.e2e.helpers import make_beam_config, make_scan_config
+
     from vsem_eb_ss.beam.scanner import ScanGenerator
 
     cfg = make_scan_config(nx=16, ny=16, pixel_size_nm=5.0, scan_rate_MHz=800.0)
@@ -76,6 +79,7 @@ def test_t2_invalid_pixel_size_energy_and_scan_rate_rejected() -> None:
 def test_t2_extreme_stage_tilt_70deg_yield_enhancement(flat_si_wafer_geo: Any) -> None:
     """Features #20, #22: 70° grazing tilt increases total SE+BSE yield over 0°; invalid tilt rejected."""
     from tests.e2e.helpers import make_beam_config, make_primary_events
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.transport.engine import TransportEngine
 
@@ -112,6 +116,7 @@ def test_t2_extreme_stage_tilt_70deg_yield_enhancement(flat_si_wafer_geo: Any) -
 def test_t2_quantum_barrier_grazing_total_internal_reflection() -> None:
     """Feature #22: Sub-barrier / grazing internal electrons experience 0% transmission (no NaN)."""
     import math as _m
+
     from vsem_eb_ss.transport.kernels_cpu import quantum_barrier_transmission
 
     # Below barrier: E = 2.0 eV < U = 4.5 eV -> strict total internal reflection

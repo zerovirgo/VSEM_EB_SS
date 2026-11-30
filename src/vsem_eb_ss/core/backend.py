@@ -77,6 +77,9 @@ def select_backend(requested: str = "auto") -> str:
     )
 
 
+resolve_backend = select_backend
+
+
 def get_backend_info(requested: str = "auto") -> BackendInfo:
     """Inspect environment capabilities and return a BackendInfo descriptor."""
     active = select_backend(requested)

@@ -16,6 +16,7 @@ pytestmark = pytest.mark.tier2
 def test_t2_grazing_incidence_and_coplanar_boundary_push_tolerance(sio2_on_si_geo: Any) -> None:
     """Feature #13: Grazing rays and coplanar boundary launches never enter infinite zero-step loops."""
     import numpy as np
+
     from vsem_eb_ss.geometry.navigator import Navigator
 
     nav = Navigator(sio2_on_si_geo.compile())
@@ -63,6 +64,7 @@ def test_t2_overlapping_volumes_detected_by_check_overlaps() -> None:
 def test_t2_domain_exit_terminates_cleanly_without_crash(flat_si_wafer_geo: Any) -> None:
     """Features #12, #13: Primary electron aimed laterally out of world terminates cleanly."""
     from tests.e2e.helpers import assert_finite, make_primary_events
+
     from vsem_eb_ss.transport.engine import TransportEngine
 
     events = make_primary_events(

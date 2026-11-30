@@ -139,7 +139,7 @@ def _instantiate_specimen(preset: str, params: Mapping[str, Any] | None = None) 
     key = preset.strip().lower().replace("-", "_")
     kwargs = dict(params or {})
     try:
-        if key == "wafer":
+        if key in ("wafer", "quickstart"):
             if "layers" not in kwargs:
                 kwargs["layers"] = [("Oxide", "SiO2", 50.0), ("Substrate", "Si", 300.0)]
             else:
@@ -405,7 +405,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     acc_cfg = dict(cfg.get("acc") or {})
     transport_cfg = dict(cfg.get("transport") or {})
 
-    preset = args.geometry if args.geometry is not None else str(geo_cfg.get("preset", "trench"))
+    preset = (
+        args.geometry
+        if args.geometry is not None
+        else (
+            args.preset
+            if getattr(args, "preset", None) is not None
+            else str(geo_cfg.get("preset", "trench"))
+        )
+    )
     if args.with_chamber is not None:
         with_chamber = bool(args.with_chamber)
     else:
@@ -533,9 +541,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
     output = pipeline.run_all(pipe_cfg)
 
     saved_files: dict[str, str] = {}
-    if args.output:
+    out_dir_arg = getattr(args, "output_dir", None)
+    output_file = args.output
+    export_png_file = args.export_png
+    if out_dir_arg:
+        out_dir = Path(out_dir_arg)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if not output_file:
+            output_file = str(out_dir / "sim_out.root")
+        if not export_png_file:
+            export_png_file = str(out_dir / "micrograph.png")
+
+    if output_file:
         p_out = _save_data_file(
-            args.output,
+            output_file,
             sim_result=output.sim_result,
             sem_image=output.sem_image,
         )
@@ -545,8 +564,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         p_tif = save_tiff16(output.sem_image, args.export_tiff)
         saved_files["tiff"] = str(p_tif)
 
-    if args.export_png:
-        p_png = save_png(output.sem_image, args.export_png, bit_depth=16)
+    if export_png_file:
+        p_png = save_png(output.sem_image, export_png_file, bit_depth=16)
         saved_files["png"] = str(p_png)
 
     if args.export_html:
@@ -867,6 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = subparsers.add_parser("run", help="Run the 5-stage SEM/EBI simulation pipeline")
     p_run.add_argument("--config", type=str, default=None, help="YAML or JSON simulation config")
     p_run.add_argument("--geometry", type=str, default=None, help=f"Geometry preset ({', '.join(GEOMETRY_PRESETS)})")
+    p_run.add_argument("--preset", type=str, default=None, help="Shorthand alias for --geometry (including 'quickstart')")
     chamber_grp = p_run.add_mutually_exclusive_group()
     chamber_grp.add_argument("--with-chamber", dest="with_chamber", action="store_true", default=None, help="Wrap specimen in compact physical chamber (default)")
     chamber_grp.add_argument("--no-chamber", dest="with_chamber", action="store_false", default=None, help="Simulate bare specimen without chamber")
@@ -889,6 +909,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--backend", type=str, default=None, help="Compute backend (auto, cpu, cuda, cudasim)")
     p_run.add_argument("--seed", type=int, default=None, help="Deterministic RNG seed")
     p_run.add_argument("--output", type=str, default=None, help="Save results (.root, .h5, .parquet)")
+    p_run.add_argument("--output-dir", type=str, default=None, help="Directory where default sim_out.root and micrograph.png are written")
     p_run.add_argument("--export-tiff", type=str, default=None, help="Also export lossless 16-bit TIFF")
     p_run.add_argument("--export-png", type=str, default=None, help="Also export 16-bit PNG")
     p_run.add_argument("--export-html", type=str, default=None, help="Also export interactive 3D Plotly HTML")
@@ -953,11 +974,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_TOP_LEVEL_RUN_SHORTHAND_FLAGS = frozenset(
+    {"--preset", "--output-dir", "--geometry", "--config"}
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for ``vsem-sim``. Returns integer process exit code."""
     parser = build_parser()
+    raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+    if raw_argv and raw_argv[0].split("=", 1)[0] in _TOP_LEVEL_RUN_SHORTHAND_FLAGS:
+        raw_argv = ["run", *raw_argv]
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(raw_argv)
     except SystemExit as exc:
         if exc.code is None:
             return 0
@@ -984,3 +1013,7 @@ __all__ = [
     "load_config_file",
     "main",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

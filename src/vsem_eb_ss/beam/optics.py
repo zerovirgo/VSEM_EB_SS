@@ -11,7 +11,8 @@ Implements Feature #20:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
+from typing import Any
 
 import numpy as np
 
@@ -45,8 +46,41 @@ class BeamConfig:
     drift_temp_coeff_nm_s_K: tuple[float, float] = (0.0, 0.0)
     temperature_K: float = ROOM_TEMP_K
     ref_temperature_K: float = ROOM_TEMP_K
+    probe_diameter_nm: float | None = None
+    semi_angle_rad: InitVar[float | None] = None
+    Cs_mm: InitVar[float | None] = None
+    Cc_mm: InitVar[float | None] = None
+    dE_eV: InitVar[float | None] = None
+    tilt_deg: InitVar[float | None] = None
+    working_distance_mm: InitVar[float | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(
+        self,
+        semi_angle_rad: float | None = None,
+        Cs_mm: float | None = None,
+        Cc_mm: float | None = None,
+        dE_eV: float | None = None,
+        tilt_deg: float | None = None,
+        working_distance_mm: float | None = None,
+    ) -> None:
+        if semi_angle_rad is not None:
+            self.convergence_angle_rad = float(semi_angle_rad)
+        if Cs_mm is not None:
+            self.spherical_aberration_nm = float(Cs_mm) * 1.0e6
+        if Cc_mm is not None:
+            self.chromatic_aberration_nm = float(Cc_mm) * 1.0e6
+        if dE_eV is not None:
+            self.energy_spread_eV = float(dE_eV)
+        if tilt_deg is not None:
+            self.tilt_polar_deg = float(tilt_deg)
+        if working_distance_mm is not None:
+            self.working_distance_nm = float(working_distance_mm) * 1.0e6
+        if self.probe_diameter_nm is not None:
+            self.probe_diameter_nm = float(self.probe_diameter_nm)
+            if self.probe_diameter_nm < 0.0:
+                raise ValueError(
+                    f"probe_diameter_nm must be >= 0, got {self.probe_diameter_nm}"
+                )
         if not (MIN_BEAM_ENERGY_EV <= self.energy_eV <= MAX_BEAM_ENERGY_EV):
             raise ValueError(
                 f"energy_eV must be in [{MIN_BEAM_ENERGY_EV}, {MAX_BEAM_ENERGY_EV}] eV, "
@@ -120,16 +154,35 @@ class PSFBreakdown:
 class BeamOptics:
     """Aberrated 3D SEM/EBI beam optics model with quadrature PSF and ray sampling."""
 
-    def __init__(self, config: BeamConfig | None = None) -> None:
-        self.config: BeamConfig = config if config is not None else BeamConfig()
+    def __init__(self, config: BeamConfig | None = None, **kwargs: Any) -> None:
+        if config is None and kwargs:
+            self.config = BeamConfig(**kwargs)
+        else:
+            self.config = config if config is not None else BeamConfig()
 
     def psf_breakdown(self) -> PSFBreakdown:
         """Compute exact quadrature PSF components and elliptical Gaussian sigmas."""
         cfg = self.config
         lam = de_broglie_wavelength_nm(cfg.energy_eV)
-        alpha = cfg.convergence_angle_rad
+        if cfg.probe_diameter_nm == 0.0:
+            return PSFBreakdown(
+                wavelength_nm=lam,
+                d_g_nm=0.0,
+                d_d_nm=0.0,
+                d_s_nm=0.0,
+                d_c_nm=0.0,
+                d_def_nm=0.0,
+                d_ast_nm=0.0,
+                d_tot_nm=0.0,
+                d_major_nm=0.0,
+                d_minor_nm=0.0,
+                sigma_major_nm=0.0,
+                sigma_minor_nm=0.0,
+                astigmatism_angle_deg=cfg.astigmatism_angle_deg,
+            )
 
-        d_g = cfg.source_size_nm
+        alpha = cfg.convergence_angle_rad
+        d_g = cfg.probe_diameter_nm if cfg.probe_diameter_nm is not None else cfg.source_size_nm
         d_d = 0.6 * lam / alpha
         d_s = 0.5 * cfg.spherical_aberration_nm * (alpha**3)
         d_c = cfg.chromatic_aberration_nm * (cfg.energy_spread_eV / cfg.energy_eV) * alpha
@@ -160,6 +213,42 @@ class BeamOptics:
     def psf_diameter_nm(self) -> float:
         """Return total quadrature probe diameter d_tot in nm."""
         return self.psf_breakdown().d_tot_nm
+
+    def probe_components_nm(self) -> dict[str, float]:
+        """Return quadrature probe diameter components ``{dg, dd, ds, dc, ddef, dast}`` in nm."""
+        psf = self.psf_breakdown()
+        return {
+            "dg": psf.d_g_nm,
+            "dd": psf.d_d_nm,
+            "ds": psf.d_s_nm,
+            "dc": psf.d_c_nm,
+            "ddef": psf.d_def_nm,
+            "dast": psf.d_ast_nm,
+        }
+
+    def probe_diameter_nm(self) -> float:
+        """Return total quadrature probe diameter in nm (alias for ``psf_diameter_nm``)."""
+        return self.psf_diameter_nm()
+
+    def spot_sigma_xy_nm(self, z_offset_nm: float = 0.0) -> tuple[float, float]:
+        """Return anisotropic Gaussian probe sigmas ``(sigma_x, sigma_y)`` (nm) at ``z_offset_nm``."""
+        cfg = self.config
+        if cfg.probe_diameter_nm == 0.0:
+            return (0.0, 0.0)
+        psf = self.psf_breakdown()
+        alpha = cfg.convergence_angle_rad
+        d0_sq = psf.d_g_nm**2 + psf.d_d_nm**2 + psf.d_s_nm**2 + psf.d_c_nm**2
+        dz_tot = cfg.defocus_nm + float(z_offset_nm)
+        dz_x = dz_tot + 0.5 * cfg.astigmatism_nm
+        dz_y = dz_tot - 0.5 * cfg.astigmatism_nm
+        dx_sq = d0_sq + (2.0 * alpha * dz_x) ** 2
+        dy_sq = d0_sq + (2.0 * alpha * dz_y) ** 2
+        psi = math.radians(cfg.astigmatism_angle_deg)
+        c2 = math.cos(psi) ** 2
+        s2 = math.sin(psi) ** 2
+        sx = math.sqrt(c2 * dx_sq + s2 * dy_sq) * FWHM_TO_SIGMA
+        sy = math.sqrt(s2 * dx_sq + c2 * dy_sq) * FWHM_TO_SIGMA
+        return (float(sx), float(sy))
 
     def _orthonormal_basis(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return right-handed orthonormal basis (d0, u0, v0) for the tilted beam axis."""
@@ -240,25 +329,29 @@ class BeamOptics:
         p_focus[:, 1] = targets[:, 1] + du * u_ast[1] + dv * v_ast[1]
         p_focus[:, 2] = cfg.focus_z_nm + du * u_ast[2] + dv * v_ast[2]
 
-        # Uniformly sample objective aperture cone of semi-angle alpha
-        r_alpha = cfg.convergence_angle_rad * np.sqrt(rng.random(n))
-        chi = 2.0 * math.pi * rng.random(n)
-        sin_r = np.sin(r_alpha)
-        cos_r = np.cos(r_alpha)
-        cos_chi = np.cos(chi)
-        sin_chi = np.sin(chi)
+        if cfg.probe_diameter_nm == 0.0:
+            # Ideal zero-PSF collimated pencil beam preserving exact target XY
+            dirs = np.broadcast_to(d0[None, :], (n, 3)).copy()
+        else:
+            # Uniformly sample objective aperture cone of semi-angle alpha
+            r_alpha = cfg.convergence_angle_rad * np.sqrt(rng.random(n))
+            chi = 2.0 * math.pi * rng.random(n)
+            sin_r = np.sin(r_alpha)
+            cos_r = np.cos(r_alpha)
+            cos_chi = np.cos(chi)
+            sin_chi = np.sin(chi)
 
-        dirs = (
-            cos_r[:, None] * d0[None, :]
-            + (sin_r * cos_chi)[:, None] * u0[None, :]
-            + (sin_r * sin_chi)[:, None] * v0[None, :]
-        )
-        # Guard against grazing horizontal rays for extreme tilt + large alpha
-        dz_bad = dirs[:, 2] >= -1.0e-6
-        if np.any(dz_bad):
-            dirs[dz_bad, 2] = -1.0e-6
-        norms = np.linalg.norm(dirs, axis=1, keepdims=True)
-        dirs /= np.maximum(norms, 1.0e-15)
+            dirs = (
+                cos_r[:, None] * d0[None, :]
+                + (sin_r * cos_chi)[:, None] * u0[None, :]
+                + (sin_r * sin_chi)[:, None] * v0[None, :]
+            )
+            # Guard against grazing horizontal rays for extreme tilt + large alpha
+            dz_bad = dirs[:, 2] >= -1.0e-6
+            if np.any(dz_bad):
+                dirs[dz_bad, 2] = -1.0e-6
+            norms = np.linalg.norm(dirs, axis=1, keepdims=True)
+            dirs /= np.maximum(norms, 1.0e-15)
 
         # Back-project along ray direction to z = emission_z_nm
         t_back = (cfg.emission_z_nm - p_focus[:, 2]) / dirs[:, 2]

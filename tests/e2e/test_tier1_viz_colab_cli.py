@@ -24,6 +24,7 @@ def test_t1_plotly_3d_scene_geometry_trajectories_and_field_slices(
     import numpy as np
     import plotly.graph_objects as go
     from tests.e2e.helpers import assert_no_secrets_in_text, make_primary_events
+
     from vsem_eb_ss.transport.engine import TransportEngine
     from vsem_eb_ss.viz.scene3d import build_3d_scene, export_scene_html
 
@@ -50,6 +51,7 @@ def test_t1_mesh_and_trajectory_export_stl_obj_glb_vtp_html(
     """Feature #29: Exporters write reloadable .stl, .obj, .glb, .vtp, and .html artifacts."""
     import trimesh
     from tests.e2e.helpers import make_primary_events
+
     from vsem_eb_ss.transport.engine import TransportEngine
     from vsem_eb_ss.viz.exporters import export_geometry_meshes, export_trajectories_vtp
     from vsem_eb_ss.viz.scene3d import build_3d_scene, export_scene_html
@@ -84,6 +86,7 @@ def test_t1_2d_calibrated_sem_viewer_and_16bit_tiff_png_export(artifact_dir: Pat
     """Feature #29: 2D calibrated SEM viewer exports 16-bit TIFF and annotated PNG."""
     import numpy as np
     from PIL import Image
+
     from vsem_eb_ss.core.schema import SEMImage
     from vsem_eb_ss.viz.image2d import export_sem_png, export_sem_tiff16
 

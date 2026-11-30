@@ -24,6 +24,7 @@ def test_t4_scenario1_grounded_vs_floating_via_pvc_ebi(etd_se_config: dict[str, 
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.charging.poisson import ChargingSolver
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.geometry.semiconductor import build_pvc_via_pair

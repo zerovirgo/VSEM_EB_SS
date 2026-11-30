@@ -159,9 +159,9 @@ Every Survey feature from Explorer 1, Spec Miner 2, and Spec Miner 3 is assigned
 | M3 | `fields_charging_acc` | `fields/` (3D EM superposition, relativistic Boris/RK45), `charging/` (3D Poisson, RIC/PF/FN/SRH/breakdown, PVC/AVC/CCVC), `acc/` (flood, interleaved bias, PID) | M1, M2 | DONE (28/28 M3, 98/98 M1–M3, Gate PASS, `f5d5b0c`) | f9f30b8ade359c832eddba233e2b25b7 |
 | M4 | `transport_beam` | `beam/` (aberrated 3D PSF, 0.1–10 nm/px scan patterns & rates), `transport/` (Numba CPU & CUDA wavefront MC, full cascades & SE1–SE4/Auger/X-ray genealogy, coupled EM/charging) | M1, M2, M3 | DONE (24/24 M4, 169/169 M1–M5 unit tests, Gate PASS, Auditor CLEAN) | 29e2c5ade3c145676ab67b75b48f6800 |
 | M5 | `detectors_pipeline` | `detectors/` (ETD, In-Lens/TTL, Segmented SSD-BSE), `pipeline/` (CMSSW 5-stage runner, image formation, `.root`/`.parquet`/`.h5` I/O) | M1, M2 | DONE (47/47 M5, 117/117 M1+M2+M5, Gate PASS) | 93110a41a52e7863578de1d220f2ac22 |
-| M6 | `viz_colab_cli` | `viz/` (Plotly 3D, VTK/STL/GLB export, 2D calibrated micrographs), `cli.py`, 4 Google Colab GPU notebooks + `README.md` | M2, M3, M4, M5 | DONE (27/27 M6, 196/196 M1–M6 unit tests, Gate PASS, Auditor CLEAN) | 9d9a8b2ee9de3aab6a14c14e228edd94 |
+| M6 | `viz_colab_cli` | `viz/` (Plotly 3D, VTK/STL/GLB export, 2D calibrated micrographs), `cli.py`, 4 Google Colab GPU notebooks + `README.md` | M2, M3, M4, M5 | DONE (27/27 M6, 196/196 M1–M6 unit tests, Gate PASS, Auditor CLEAN, `6481125`) | 9d9a8b2ee9de3aab6a14c14e228edd94 |
 | E2E | `e2e_testing_track` | Opaque-box requirement-driven E2E test suite (`TEST_INFRA.md`, Tiers 1–4 tests, `TEST_READY.md`) | none (runs parallel) | DONE (93 tests, 30/30 features, TEST_READY.md published) | 442beb3bdaa5fdc19935d85af0b6ce71 |
-| M7 | `final_e2e_hardening` | Final Milestone: Phase 1 (pass 100% E2E Tiers 1–4) → Phase 2 (Tier 5 white-box adversarial coverage hardening) | M1–M6, E2E | PLANNED | — |
+| M7 | `final_e2e_hardening` | Final Milestone: Phase 1 (pass 100% E2E Tiers 1–4) → Phase 2 (Tier 5 white-box adversarial coverage hardening) | M1–M6, E2E | IN_PROGRESS (Phase 1 — Tier 1 DONE 38/38, 203/203 unit, Auditor CLEAN) | 415a69a24ba0af82894416677cfa3ea9 |
 
 ---
 

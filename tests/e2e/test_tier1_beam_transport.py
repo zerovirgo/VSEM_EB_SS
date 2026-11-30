@@ -46,6 +46,7 @@ def test_t1_scan_patterns_all_modes_and_0p1_to_10nm_px(rng: Any) -> None:
     """Feature #21: All 6 scan patterns and 0.1–10 nm/px pixel sizes generate valid BeamEvents."""
     import numpy as np
     from tests.e2e.helpers import make_beam_config, make_scan_config
+
     from vsem_eb_ss.beam.scanner import ScanGenerator
 
     beam_cfg = make_beam_config(energy_eV=1000.0, beam_current_pA=200.0, probe_diameter_nm=0.0)
@@ -97,8 +98,10 @@ def test_t1_scan_patterns_all_modes_and_0p1_to_10nm_px(rng: Any) -> None:
 def test_t1_scan_rate_dwell_time_and_poisson_np_sampling(rng: Any) -> None:
     """Feature #21: Scan-rate/dwell coupling and Poisson primary electron count statistics."""
     from collections import Counter
+
     import numpy as np
     from tests.e2e.helpers import make_beam_config, make_scan_config
+
     from vsem_eb_ss.beam.scanner import ScanGenerator
     from vsem_eb_ss.core.constants import ELEMENTARY_CHARGE_C
 
@@ -125,6 +128,7 @@ def test_t1_scan_rate_dwell_time_and_poisson_np_sampling(rng: Any) -> None:
 def test_t1_wavefront_mc_cpu_si_yield_and_barrier_refraction(flat_si_wafer_geo: Any) -> None:
     """Feature #22: CPU wavefront MC on flat Si at 1 keV produces physically plausible yields."""
     from tests.e2e.helpers import assert_finite, make_primary_events
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.transport.engine import TransportEngine
 
@@ -153,6 +157,7 @@ def test_t1_wavefront_mc_cpu_si_yield_and_barrier_refraction(flat_si_wafer_geo: 
 def test_t1_particle_cascade_genealogy_pe_bse_se1_se2_auger_xray(flat_si_wafer_geo: Any) -> None:
     """Feature #23: Full multi-species particle cascade & unambiguous genealogy."""
     from tests.e2e.helpers import assert_valid_genealogy, make_primary_events
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.transport.engine import TransportEngine
 
@@ -178,6 +183,7 @@ def test_t1_transport_trajectory_recording_and_deterministic_seed(flat_si_wafer_
     """Features #22, #23: Trajectory recording populates arrays & identical seed is deterministic."""
     import numpy as np
     from tests.e2e.helpers import assert_valid_genealogy, make_primary_events
+
     from vsem_eb_ss.transport.engine import TransportEngine
 
     events = make_primary_events(n_events=30, energy_eV=1000.0, pos_nm=(0.0, 0.0, 40.0))

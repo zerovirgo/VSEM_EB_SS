@@ -18,9 +18,9 @@ class GeoElement:
     A: float  # Standard atomic weight (g/mol)
     symbol: str  # IUPAC symbol, e.g. "Si"
     name: str  # Full name, e.g. "Silicon"
-    mean_excitation_eV: float  # ICRU-37 mean excitation potential I (eV)
-    k_shell_binding_eV: float  # K-shell binding energy (eV)
-    fluorescence_yield_k: float  # K-shell fluorescence yield omega_K in [0, 1]
+    mean_excitation_eV: float | None = None  # ICRU-37 mean excitation potential I (eV)
+    k_shell_binding_eV: float = 0.0  # K-shell binding energy (eV)
+    fluorescence_yield_k: float = 0.0  # K-shell fluorescence yield omega_K in [0, 1]
     l_shell_binding_eV: float = 0.0  # L3-shell binding energy (eV)
 
     def __post_init__(self) -> None:
@@ -28,6 +28,11 @@ class GeoElement:
             raise ValueError(f"Atomic number Z must be >= 1, got {self.Z}")
         if self.A <= 0.0:
             raise ValueError(f"Atomic weight A must be > 0, got {self.A}")
+        if self.mean_excitation_eV is None:
+            known = globals().get("_BY_Z", {}).get(self.Z)
+            resolved_i = known.mean_excitation_eV if known is not None else 10.0 * float(self.Z)
+            object.__setattr__(self, "mean_excitation_eV", float(resolved_i))
+        assert self.mean_excitation_eV is not None
         if self.mean_excitation_eV <= 0.0:
             raise ValueError(
                 f"mean_excitation_eV must be > 0, got {self.mean_excitation_eV}"

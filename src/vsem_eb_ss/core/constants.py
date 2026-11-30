@@ -65,6 +65,7 @@ ROOM_TEMP_K: float = 300.0
 
 # --- Convenient Physics Aliases ---
 ELECTRON_MASS_EV: float = M_E_EV_C2
+ELECTRON_MASS_EV_C2: float = M_E_EV_C2
 CLASSICAL_ELECTRON_RADIUS_NM: float = R_E_NM
 BOHR_RADIUS_NM: float = A_0_NM
 K_BOLTZMANN_EV_K: float = K_B_EV_K

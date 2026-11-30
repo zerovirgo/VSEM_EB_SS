@@ -20,6 +20,7 @@ from vsem_eb_ss.charging.transport import (
 from vsem_eb_ss.charging.voltage_contrast import (
     CCVCModel,
     ChargingSolver,
+    VoltageContrastModel,
     se_yield_modulation,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "DomainBCs",
     "Grid3D",
     "PoissonSolver3D",
+    "VoltageContrastModel",
     "compute_dose_rate_Gy_s",
     "fowler_nordheim_current_A_m2",
     "poole_frenkel_factor",

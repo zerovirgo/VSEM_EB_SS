@@ -23,6 +23,7 @@ def test_t4_scenario4_multilayer_bse_comp_vs_topo(ssd_bse_config: dict[str, Any]
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.detectors.bse_ssd import SSDBSEDetector
     from vsem_eb_ss.geometry.semiconductor import build_bse_comp_topo_test_wafer
     from vsem_eb_ss.pipeline.runner import PipelineConfig, SimulationPipeline

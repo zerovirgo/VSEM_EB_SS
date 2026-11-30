@@ -771,7 +771,7 @@ def _finalize_escaped_species(
     if species_hint == SPECIES_XRAY_CHAR or species_hint == SPECIES_XRAY_BREM or species_hint == SPECIES_AUGER:
         return species_hint
     if generation == 0:
-        if entered_specimen == 1 and (energy_eV >= SE_ENERGY_CUTOFF_EV or bse_flag == 1):
+        if entered_specimen == 1 and bse_flag == 1 and energy_eV >= SE_ENERGY_CUTOFF_EV:
             return SPECIES_BSE
         return SPECIES_PE
     return species_hint
@@ -1215,9 +1215,19 @@ def kernel_phase_b_boundary_cpu(
                 entered_specimen[i] = 1
             if prev_role == ROLE_SPECIMEN and mat_is_vacuum[next_med] == 1:
                 if generation[i] == 0:
-                    bse_flag[i] = 1
-                    if e_b >= SE_ENERGY_CUTOFF_EV:
-                        species_hint[i] = SPECIES_BSE
+                    if tz > 0.0:
+                        bse_flag[i] = 1
+                        if e_b >= SE_ENERGY_CUTOFF_EV:
+                            species_hint[i] = SPECIES_BSE
+                    else:
+                        bse_flag[i] = 0
+                elif (
+                    species_hint[i] != SPECIES_AUGER
+                    and species_hint[i] != SPECIES_XRAY_CHAR
+                    and species_hint[i] != SPECIES_XRAY_BREM
+                    and e_b >= SE_ENERGY_CUTOFF_EV
+                ):
+                    species_hint[i] = SPECIES_BSE
 
             vtx_valid[i] = 1
             vtx_track_id[i] = track_id[i]
@@ -1490,7 +1500,9 @@ def kernel_phase_c_scatter_cpu(
                 e_prime = ef * (u_f ** (2.0 / 3.0))
                 se_E = dE + e_prime - ef
             else:
-                se_E = dE - mat_band_gap_eV[m]
+                u_v = _rng_next_f64(rng_state, i)
+                e_avail = dE - mat_band_gap_eV[m]
+                se_E = e_avail * u_v if e_avail > 0.0 else 0.0
             if se_E < 0.0:
                 se_E = 0.0
 

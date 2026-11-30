@@ -329,7 +329,7 @@ def compile_geometry(
         world_bbox_max=world_bmax,
         epsil_nm=float(epsil_nm),
         node_paths=tuple(node_paths),
-        medium_map=dict(manager.media),
+        medium_map=dict(manager.media.items()),
     )
 
 

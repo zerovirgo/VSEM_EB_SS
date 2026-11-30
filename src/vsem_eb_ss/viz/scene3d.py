@@ -869,6 +869,7 @@ def build_scene3d(
     tracks: Sequence[SimTrack] | None = None,
     vertices: Sequence[SimVertex] | None = None,
     field_source: Any = None,
+    potential_3d_V: np.ndarray | None = None,
     field_plane: FieldPlane = "xz",
     field_position_nm: float | None = None,
     field_quantity: FieldQuantity = "potential_V",
@@ -912,6 +913,31 @@ def build_scene3d(
             position_nm=field_position_nm,
             quantity=field_quantity,
         )
+    elif potential_3d_V is not None:
+        arr = np.asarray(potential_3d_V, dtype=np.float64)
+        if arr.ndim != 3:
+            raise ValueError(f"potential_3d_V must be a 3D array, got shape {arr.shape}")
+        bmin = (
+            builder._bbox_min
+            if builder._bbox_min is not None
+            else np.array([-100.0, -100.0, -100.0], dtype=np.float64)
+        )
+        bmax = (
+            builder._bbox_max
+            if builder._bbox_max is not None
+            else np.array([100.0, 100.0, 100.0], dtype=np.float64)
+        )
+        span = np.maximum(bmax - bmin, 1.0)
+        shp = (int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2]))
+        sp = tuple(float(span[i] / max(shp[i], 1)) for i in range(3))
+        orig = tuple(float(bmin[i] + 0.5 * sp[i]) for i in range(3))
+        grid = Grid3D(origin_nm=orig, spacing_nm=sp, shape=shp)
+        builder.add_field_slice(
+            (grid, arr),
+            plane=field_plane,
+            position_nm=field_position_nm,
+            quantity="potential_V",
+        )
     return builder.build()
 
 
@@ -932,14 +958,20 @@ def render_scene_html(
     return out
 
 
+build_3d_scene = build_scene3d
+export_scene_html = render_scene_html
+
+
 __all__ = [
     "CATEGORY_COLORS",
     "MATERIAL_COLORS",
     "ROLE_STYLE",
     "SPECIES_COLORS",
     "Scene3DBuilder",
+    "build_3d_scene",
     "build_scene3d",
     "decimate_trajectory",
+    "export_scene_html",
     "render_scene_html",
     "resolve_volume_style",
 ]

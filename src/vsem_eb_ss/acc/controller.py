@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from vsem_eb_ss.fields.em_fields import CompositeEMField, ExtractorField, RetardingField
 
@@ -16,6 +17,23 @@ class ACCMode(str, Enum):
     INTERLEAVED_BIAS = "interleaved_bias"
     PID = "pid"
     HYBRID = "hybrid"
+
+    @classmethod
+    def _missing_(cls, value: object) -> ACCMode | None:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            aliases = {
+                "flood": cls.FLOOD_GUN,
+                "flood_gun": cls.FLOOD_GUN,
+                "interleaved": cls.INTERLEAVED_BIAS,
+                "interleaved_bias": cls.INTERLEAVED_BIAS,
+                "pid": cls.PID,
+                "off": cls.OFF,
+                "hybrid": cls.HYBRID,
+            }
+            if norm in aliases:
+                return aliases[norm]
+        return None
 
 
 @dataclass
@@ -93,8 +111,35 @@ class ACCConfig:
 class ACCController:
     """Stateful Auto Charge Control (ACC) controller for SEM/EBI stabilization."""
 
-    def __init__(self, config: ACCConfig | None = None) -> None:
-        self.config = config if config is not None else ACCConfig()
+    def __init__(
+        self,
+        config: ACCConfig | None = None,
+        *,
+        mode: ACCMode | str | None = None,
+        flood_duration_ns: float | None = None,
+        period_ns: float | None = None,
+        setpoint_V: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if config is None and (
+            mode is not None
+            or flood_duration_ns is not None
+            or period_ns is not None
+            or setpoint_V is not None
+            or kwargs
+        ):
+            cfg_kwargs: dict[str, Any] = dict(kwargs)
+            if mode is not None:
+                cfg_kwargs["mode"] = ACCMode(mode)
+            if flood_duration_ns is not None:
+                cfg_kwargs["pre_scan_flood_duration_ns"] = float(flood_duration_ns)
+            if period_ns is not None:
+                cfg_kwargs["frame_period_ns"] = float(period_ns)
+            if setpoint_V is not None:
+                cfg_kwargs["target_surface_potential_V"] = float(setpoint_V)
+            self.config = ACCConfig(**cfg_kwargs)
+        else:
+            self.config = config if config is not None else ACCConfig()
         self._integral_V_ns: float = 0.0
         self._prev_error_V: float | None = None
         self._prev_time_ns: float | None = None

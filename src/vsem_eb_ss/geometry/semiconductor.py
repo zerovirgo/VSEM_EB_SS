@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from enum import IntEnum
 from typing import Any
 
@@ -118,30 +118,44 @@ def _make_medium(
 class WaferStack:
     """Planar multi-layer wafer stack ordered top-to-bottom from ``top_z_nm``."""
 
-    layers: Sequence[tuple[str, str | GeoMaterial, float]]
+    layers: Sequence[tuple[Any, ...]]
     width_x_nm: float = 1000.0
     width_y_nm: float = 1000.0
     grounded_substrate: bool = True
     substrate_bias_V: float = 0.0
     top_z_nm: float = 0.0
     world_margin_nm: float = 500.0
+    width_nm: InitVar[float | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, width_nm: float | None = None) -> None:
+        if width_nm is not None:
+            self.width_x_nm = float(width_nm)
+            self.width_y_nm = float(width_nm)
         if not self.layers:
             raise ValueError("WaferStack requires at least one layer")
         if self.width_x_nm <= 0.0 or self.width_y_nm <= 0.0:
             raise ValueError("WaferStack width_x_nm and width_y_nm must be positive")
         if self.world_margin_nm <= 0.0:
             raise ValueError("WaferStack world_margin_nm must be positive")
+        normalized: list[tuple[str, str | GeoMaterial, float]] = []
         for idx, entry in enumerate(self.layers):
-            if len(entry) != 3:
-                raise ValueError(f"Layer {idx} must be (name, material, thickness_nm)")
-            lname, mat, thick = entry
+            if len(entry) == 2:
+                mat, thick = entry
+                mat_label = mat.name if isinstance(mat, GeoMaterial) else str(mat)
+                lname = f"Layer_{idx}_{mat_label}"
+            elif len(entry) == 3:
+                lname, mat, thick = entry
+            else:
+                raise ValueError(
+                    f"Layer {idx} must be (name, material, thickness_nm) or (material, thickness_nm)"
+                )
             if not lname or not isinstance(lname, str):
                 raise ValueError(f"Layer {idx} name must be a non-empty string")
             _resolve_material(mat)
             if float(thick) <= 0.0:
                 raise ValueError(f"Layer {lname!r} thickness must be positive, got {thick}")
+            normalized.append((lname, mat, float(thick)))
+        self.layers = tuple(normalized)
 
     @property
     def total_thickness_nm(self) -> float:
@@ -212,8 +226,11 @@ class Trench:
     fill_material: str | GeoMaterial | None = None
     grounded_substrate: bool = True
     world_margin_nm: float = 300.0
+    material: InitVar[str | GeoMaterial | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, material: str | GeoMaterial | None = None) -> None:
+        if material is not None:
+            self.dielectric_material = material
         if self.width_nm <= 0.0 or self.depth_nm <= 0.0 or self.length_nm <= 0.0:
             raise ValueError("Trench width_nm, depth_nm, length_nm must be positive")
         if self.substrate_thickness_nm <= 0.0 or self.world_margin_nm <= 0.0:
@@ -413,8 +430,22 @@ class Via:
     substrate_thickness_nm: float = 300.0
     wafer_width_nm: float = 400.0
     world_margin_nm: float = 300.0
+    height_nm: InitVar[float | None] = None
+    material: InitVar[str | GeoMaterial | None] = None
+    floating: InitVar[bool | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(
+        self,
+        height_nm: float | None = None,
+        material: str | GeoMaterial | None = None,
+        floating: bool | None = None,
+    ) -> None:
+        if height_nm is not None:
+            self.depth_nm = float(height_nm)
+        if material is not None:
+            self.via_material = material
+        if floating is not None:
+            self.grounded = not bool(floating)
         if self.diameter_nm <= 0.0 or self.depth_nm <= 0.0:
             raise ValueError("Via diameter_nm and depth_nm must be positive")
         d_bot = self.diameter_nm if self.bottom_diameter_nm is None else float(self.bottom_diameter_nm)
@@ -853,8 +884,11 @@ class MetalLine:
     grounded: bool = True
     bias_voltage_V: float = 0.0
     world_margin_nm: float = 300.0
+    material: InitVar[str | GeoMaterial | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, material: str | GeoMaterial | None = None) -> None:
+        if material is not None:
+            self.line_material = material
         if self.width_nm <= 0.0 or self.height_nm <= 0.0 or self.length_nm <= 0.0:
             raise ValueError("MetalLine width_nm, height_nm, length_nm must be positive")
         if self.n_lines < 1:
@@ -953,8 +987,18 @@ class DefectParticle:
     wafer_width_nm: float = 300.0
     substrate_thickness_nm: float = 200.0
     world_margin_nm: float = 200.0
+    radius_nm: InitVar[float | None] = None
+    material: InitVar[str | GeoMaterial | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(
+        self,
+        radius_nm: float | None = None,
+        material: str | GeoMaterial | None = None,
+    ) -> None:
+        if radius_nm is not None:
+            self.diameter_nm = 2.0 * float(radius_nm)
+        if material is not None:
+            self.particle_material = material
         if self.diameter_nm <= 0.0:
             raise ValueError("DefectParticle diameter_nm must be positive")
         if self.shape_kind not in ("sphere", "irregular"):
@@ -1307,6 +1351,51 @@ class ChamberBuilder:
         return mgr
 
 
+def build_chamber_geometry(
+    specimen_material: str | GeoMaterial = "Au",
+    *,
+    specimen_width_nm: float = 400.0,
+    specimen_thickness_nm: float = 100.0,
+    working_distance_nm: float = 1200.0,
+    chamber_radius_nm: float = 3000.0,
+    etd_grid_bias_V: float = 300.0,
+    bse_n_quadrants: int = 4,
+    bse_n_rings: int = 1,
+) -> GeoManager:
+    """Build a compact zero-overlap physical SEM chamber with specimen, pole piece, and detectors."""
+    specimen = WaferStack(
+        layers=[("Specimen", specimen_material, float(specimen_thickness_nm))],
+        width_x_nm=float(specimen_width_nm),
+        width_y_nm=float(specimen_width_nm),
+        world_margin_nm=200.0,
+    )
+    wd = float(working_distance_nm)
+    r_ch = float(chamber_radius_nm)
+    tw = max(100.0, 0.07 * r_ch)
+    h_pp = 0.5 * wd
+    r_pp_in = min(0.15 * r_ch, max(250.0, 0.25 * wd))
+    r_pp_out = min(0.45 * r_ch, max(r_pp_in + 200.0, 0.9 * wd))
+    stage_t = max(150.0, 0.15 * wd)
+    stage_r = min(0.55 * r_ch, max(specimen_width_nm, 0.35 * r_ch))
+    chamber = ChamberBuilder(
+        working_distance_nm=wd,
+        chamber_radius_nm=r_ch,
+        wall_thickness_nm=tw,
+        chamber_bottom_z_nm=-(float(specimen_thickness_nm) + stage_t + 0.5 * wd),
+        chamber_top_z_nm=wd + h_pp + 0.8 * wd,
+        stage_radius_nm=stage_r,
+        stage_thickness_nm=stage_t,
+        wafer_bottom_z_nm=-float(specimen_thickness_nm),
+        pole_piece_inner_radius_nm=r_pp_in,
+        pole_piece_outer_radius_nm=r_pp_out,
+        pole_piece_height_nm=h_pp,
+        bse_n_quadrants=bse_n_quadrants,
+        bse_n_rings=bse_n_rings,
+        etd_grid_bias_V=etd_grid_bias_V,
+    )
+    return chamber.build(specimen=specimen)
+
+
 __all__ = [
     "ChamberBuilder",
     "ContactHole",
@@ -1317,4 +1406,5 @@ __all__ = [
     "Via",
     "VolumeRole",
     "WaferStack",
+    "build_chamber_geometry",
 ]

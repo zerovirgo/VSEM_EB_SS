@@ -26,6 +26,7 @@ def test_t4_scenario3_finfet_cd_sem_0p5nm_dual_channels(
         make_beam_config,
         make_scan_config,
     )
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.detectors.inlens import InLensDetector

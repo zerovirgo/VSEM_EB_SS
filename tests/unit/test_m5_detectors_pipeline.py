@@ -1088,3 +1088,475 @@ class TestSimulationPipeline:
         assert math.isclose(dqe_high_redigi, dqe_high_run_all, rel_tol=1e-12, abs_tol=1e-12)
         assert 0.0 < dqe_high_redigi < dqe_low_redigi <= 1.0
 
+
+class TestTier1HardeningRegressions:
+    def test_resolve_safe_emission_z_protruding_and_upper_detector_geometries(self) -> None:
+        from vsem_eb_ss.cli import build_geometry_from_spec
+        from vsem_eb_ss.geometry.navigator import Navigator
+        from vsem_eb_ss.geometry.semiconductor import (
+            DefectParticle,
+            FinFET,
+            MetalLine,
+            WaferStack,
+        )
+        from vsem_eb_ss.geometry.shapes import Box
+        from vsem_eb_ss.geometry.volume import GeoManager, GeoVolume
+        from vsem_eb_ss.materials import GeoMedium, MaterialCategory, get_material
+
+        pipe = SimulationPipeline()
+        sc = ScanConfig(
+            nx=4,
+            ny=4,
+            pixel_size_nm=5.0,
+            dwell_time_ns=100.0,
+            beam_current_pA=10.0,
+            origin_nm=(-10.0, -10.0),
+        )
+
+        finfet_chamber = build_geometry_from_spec("finfet", with_chamber=True)[0]
+        protruding_cases = [
+            ("FinFET", FinFET().build(), 40.0),
+            ("MetalLine", MetalLine().build(), 60.0),
+            ("DefectParticle", DefectParticle().build(), 30.0),
+            ("WaferStack_top100", WaferStack(layers=[("Si", 200.0)], top_z_nm=100.0).build(), 100.0),
+            ("FinFET_Chamber", finfet_chamber, 40.0),
+        ]
+
+        for label, gm, min_spec_top in protruding_cases:
+            comp = gm.compile()
+            nav = Navigator(comp)
+            for req_z in (200.0, 500.0):
+                z_emit = pipe._resolve_safe_emission_z_nm(gm, sc, req_z)
+                assert z_emit > min_spec_top, f"{label} req={req_z} emitted at z={z_emit}"
+                _, mid_emit = nav.locate_point(np.array([0.0, 0.0, z_emit]))
+                assert comp.medium_map[mid_emit].material.category == MaterialCategory.VACUUM, (
+                    f"{label} req={req_z} resolved into {comp.medium_map[mid_emit].material.name}"
+                )
+            # Valid unobstructed vacuum req_z=200.0 must be preserved unchanged
+            assert math.isclose(
+                pipe._resolve_safe_emission_z_nm(gm, sc, 200.0), 200.0, abs_tol=1e-9
+            )
+
+        # Compact flat wafer with upper sensitive detector slab at z in [205, 215], world z in [-300, 300]
+        gm_det = GeoManager("compact_upper_det")
+        vac_med = GeoMedium("vac", material=get_material("Vacuum"))
+        si_med = GeoMedium("si", material=get_material("Si"))
+        det_med = GeoMedium("det", material=get_material("Si"), is_sensitive_detector=True)
+        world = GeoVolume("world", Box(600.0, 600.0, 600.0), vac_med)
+        gm_det.set_top_volume(world)
+        world.add_node(GeoVolume("sub", Box(200.0, 200.0, 100.0), si_med), copy_number=1, translation=(0.0, 0.0, -50.0))
+        world.add_node(GeoVolume("upper_det", Box(300.0, 300.0, 10.0), det_med), copy_number=1, translation=(0.0, 0.0, 210.0))
+        gm_det.close_geometry()
+        comp_det = gm_det.compile()
+        nav_det = Navigator(comp_det)
+
+        for req_z in (500.0, 250.0):
+            z_emit = pipe._resolve_safe_emission_z_nm(gm_det, sc, req_z)
+            assert 0.0 < z_emit < 205.0, f"Expected z_emit in (0, 205), got {z_emit}"
+            _, mid_emit = nav_det.locate_point(np.array([0.0, 0.0, z_emit]))
+            assert comp_det.medium_map[mid_emit].material.category == MaterialCategory.VACUUM
+
+    def test_parquet_large_payload_sidecar_roundtrip_and_fast_load_hits(
+        self, tmp_path: Path
+    ) -> None:
+        import time
+
+        n_tracks = 8000
+        n_verts = 80000
+        tracks = [
+            SimTrack(
+                track_id=i,
+                parent_track_id=-1 if i % 4 == 0 else i - 1,
+                event_id=i // 4,
+                generation=0 if i % 4 == 0 else 1,
+                species=ParticleSpecies.PE if i % 4 == 0 else ParticleSpecies.SE1,
+                origin_volume_id=1,
+                initial_energy_eV=1000.0 - float(i % 50),
+                exit_energy_eV=12.5,
+                path_length_nm=float(i) * 0.25,
+                flags=int(TrackFlag.ESCAPED),
+                traj_pos_nm=(
+                    np.array([[0.0, 0.0, float(i % 100)], [1.0, -1.0, -5.0]], dtype=np.float64)
+                    if i < 1000
+                    else None
+                ),
+                traj_energy_eV=(
+                    np.array([1000.0, 400.0], dtype=np.float64) if i < 1000 else None
+                ),
+                traj_time_ns=(
+                    np.array([0.0, 0.02], dtype=np.float64) if i < 1000 else None
+                ),
+            )
+            for i in range(n_tracks)
+        ]
+        vertices = [
+            SimVertex(
+                vertex_id=j,
+                track_id=j % n_tracks,
+                pos_nm=np.array([float(j % 50), float((j * 7) % 50), -float(j % 30)]),
+                time_ns=float(j) * 1.0e-4,
+                process_type=ProcessType.ELASTIC,
+                volume_id=1,
+                energy_loss_eV=float(j % 15) * 0.5,
+            )
+            for j in range(n_verts)
+        ]
+        hits = [
+            _make_hit(
+                hit_id=k,
+                detector_id=0,
+                segment_id=0,
+                energy_eV=10.0 + float(k),
+                tof_ns=float(k) * 0.25,
+                ix=k % 4,
+                iy=(k // 4) % 4,
+                species=ParticleSpecies.SE1,
+            )
+            for k in range(64)
+        ]
+        charging_state = {
+            "surface_potential_V": np.linspace(-1.5, 2.5, 16, dtype=np.float64).reshape(4, 4),
+            "iteration": 7,
+        }
+        sim_res = SimResult(
+            tracks=tracks,
+            vertices=vertices,
+            detector_hits=hits,
+            charging_state=charging_state,
+            metadata={"tag": "sidecar_regression"},
+        )
+        sem_img = SEMImage(
+            channels={"ETD": np.arange(16, dtype=np.float64).reshape(4, 4)},
+            pixel_size_nm=2.0,
+            dwell_time_ns=50.0,
+            scan_rate_MHz=20.0,
+            frame_count=1,
+            snr_by_channel={"ETD": 5.5},
+        )
+
+        pq_path = tmp_path / "large_sim.parquet"
+        save_parquet(pq_path, sim_res, sem_img)
+        sidecar_path = tmp_path / "large_sim.parquet.vsem_aux"
+        assert sidecar_path.exists()
+        assert pq_path.stat().st_size < 64 * 1024  # tiny Parquet file & Thrift footer
+
+        # Fast load_hits reads only the primary detector_hits Parquet table
+        t0 = time.perf_counter()
+        hits_only = load_hits(pq_path)
+        elapsed_s = time.perf_counter() - t0
+        assert len(hits_only) == 64
+        assert elapsed_s < 0.5
+        assert pq.read_table(pq_path).num_rows == 64
+
+        # Full load_parquet round-trips tracks, trajectories, vertices, charging_state, SEMImage
+        loaded_sim, loaded_img = load_parquet(pq_path)
+        assert len(loaded_sim.tracks) == n_tracks
+        assert len(loaded_sim.vertices) == n_verts
+        assert len(loaded_sim.detector_hits) == 64
+        assert loaded_sim.metadata == {"tag": "sidecar_regression"}
+        assert loaded_sim.tracks[0].traj_pos_nm is not None
+        assert np.allclose(loaded_sim.tracks[0].traj_pos_nm, tracks[0].traj_pos_nm)
+        assert loaded_sim.tracks[1500].traj_pos_nm is None
+        assert loaded_sim.charging_state is not None
+        assert loaded_sim.charging_state["iteration"] == 7
+        assert np.allclose(
+            loaded_sim.charging_state["surface_potential_V"],
+            charging_state["surface_potential_V"],
+        )
+        assert loaded_img is not None
+        assert np.allclose(loaded_img.channels["ETD"], sem_img.channels["ETD"])
+
+        # Overwriting the same path with a small payload cleans up the stale sidecar
+        save_parquet(pq_path, hits)
+        assert not sidecar_path.exists()
+        assert len(load_hits(pq_path)) == 64
+
+    def test_apply_dead_time_per_event_id_intra_cascade_pileup(self) -> None:
+        sc = ScanConfig(nx=2, ny=2, pixel_size_nm=2.0, dwell_time_ns=1000.0, beam_current_pA=10.0)
+        # 5 simultaneous hits from the SAME primary cascade (event_id=0) in pixel (0, 0),
+        # 1 hit from a distinct primary cascade (event_id=1) in pixel (0, 0),
+        # and 1 hit in pixel (1, 0).
+        hits = [
+            DetectorSimHit(
+                hit_id=i,
+                event_id=0,
+                track_id=i,
+                detector_id=0,
+                segment_id=0,
+                entry_pos_nm=np.zeros(3),
+                entry_dir=np.array([0.0, 0.0, 1.0]),
+                entry_energy_eV=10.0,
+                deposited_energy_eV=10.0,
+                tof_ns=1.0 + 0.1 * i,
+                pixel_ix=0,
+                pixel_iy=0,
+                species=ParticleSpecies.SE1,
+                origin_volume_id=1,
+            )
+            for i in range(5)
+        ] + [
+            DetectorSimHit(
+                hit_id=5,
+                event_id=1,
+                track_id=5,
+                detector_id=0,
+                segment_id=0,
+                entry_pos_nm=np.zeros(3),
+                entry_dir=np.array([0.0, 0.0, 1.0]),
+                entry_energy_eV=10.0,
+                deposited_energy_eV=10.0,
+                tof_ns=1.0,
+                pixel_ix=0,
+                pixel_iy=0,
+                species=ParticleSpecies.SE1,
+                origin_volume_id=1,
+            ),
+            DetectorSimHit(
+                hit_id=6,
+                event_id=2,
+                track_id=6,
+                detector_id=0,
+                segment_id=0,
+                entry_pos_nm=np.zeros(3),
+                entry_dir=np.array([0.0, 0.0, 1.0]),
+                entry_energy_eV=10.0,
+                deposited_energy_eV=10.0,
+                tof_ns=1.0,
+                pixel_ix=1,
+                pixel_iy=0,
+                species=ParticleSpecies.SE1,
+                origin_volume_id=1,
+            ),
+        ]
+
+        accepted, lost = apply_dead_time(
+            hits, dead_time_ns=15.0, mode="non_paralyzable", scan_config=sc
+        )
+        # In pixel (0, 0): event_id=0 has 5 simultaneous hits -> 1 accepted, 4 lost;
+        # event_id=1 is placed 500 ns later -> accepted; pixel (1, 0) event_id=2 -> accepted.
+        assert len(accepted) == 3
+        assert lost == 4
+        assert [h.hit_id for h in accepted] == [0, 5, 6]
+
+    def test_parquet_sidecar_path_traversal_missing_and_truncated_header_guards(
+        self, tmp_path: Path
+    ) -> None:
+        import zlib
+
+        from vsem_eb_ss.pipeline.io import (
+            _PARQUET_AUX_FILE_KEY,
+            _PARQUET_AUX_MAGIC,
+            _pack_parquet_aux_binary,
+            _tracks_to_columns,
+            _unpack_parquet_aux_binary,
+            _vertices_to_columns,
+        )
+
+        # Create a valid sidecar outside the parquet subdirectory
+        sub = tmp_path / "subdir"
+        sub.mkdir()
+        tcols, pcols = _tracks_to_columns([])
+        vcols = _vertices_to_columns([])
+        outside_blob = _pack_parquet_aux_binary(
+            SimResult(metadata={"leaked": "outside"}),
+            tcols,
+            pcols,
+            vcols,
+            None,
+        )
+        outside_sidecar = tmp_path / "secret.vsem_aux"
+        outside_sidecar.write_bytes(outside_blob)
+
+        # Create a symlink inside subdir pointing outside to secret.vsem_aux
+        symlink_sidecar = sub / "escaped_link.vsem_aux"
+        symlink_sidecar.symlink_to(outside_sidecar)
+
+        sample_hits = [_make_hit(hit_id=0, energy_eV=12.0)]
+        evil_pq = sub / "evil.parquet"
+        save_parquet(evil_pq, SimResult(detector_hits=sample_hits, metadata={"ok": True}))
+        base_table = pq.read_table(evil_pq)
+        base_meta = {
+            k: v
+            for k, v in (base_table.schema.metadata or {}).items()
+            if not k.startswith(b"vsem_eb_ss_")
+        }
+
+        malicious_payloads = [
+            b"../secret.vsem_aux",
+            b"..\\secret.vsem_aux",
+            str(outside_sidecar).encode("utf-8"),
+            b"escaped_link.vsem_aux",
+            b"bad\x00name.vsem_aux",
+            b"",
+            b".",
+            b"..",
+        ]
+        for payload in malicious_payloads:
+            meta = dict(base_meta)
+            meta[_PARQUET_AUX_FILE_KEY] = payload
+            pq.write_table(base_table.replace_schema_metadata(meta), evil_pq)
+            with pytest.raises(ValueError):
+                load_parquet(evil_pq)
+
+        # Missing sidecar in the same directory raises FileNotFoundError in load_parquet,
+        # while load_hits() continues to read the primary detector_hits table cleanly.
+        missing_meta = dict(base_meta)
+        missing_meta[_PARQUET_AUX_FILE_KEY] = b"nonexistent_sidecar.vsem_aux"
+        pq.write_table(base_table.replace_schema_metadata(missing_meta), evil_pq)
+        with pytest.raises(FileNotFoundError, match="Missing Parquet auxiliary sidecar file"):
+            load_parquet(evil_pq)
+        loaded_hits = load_hits(evil_pq)
+        assert len(loaded_hits) == 1
+        assert loaded_hits[0].hit_id == 0
+
+        # Truncated binary header length exceeding decompressed buffer raises ValueError
+        truncated_raw = _PARQUET_AUX_MAGIC + (9999).to_bytes(4, byteorder="little") + b'{"a":1'
+        with pytest.raises(ValueError, match="Truncated VSEM_EB_SS Parquet auxiliary binary header"):
+            _unpack_parquet_aux_binary(zlib.compress(truncated_raw))
+
+    def test_resolve_safe_emission_z_above_specimen_invariant_across_all_roi_pixels(self) -> None:
+        from vsem_eb_ss.geometry.navigator import Navigator
+        from vsem_eb_ss.geometry.semiconductor import (
+            DefectParticle,
+            MetalLine,
+            Trench,
+            WaferStack,
+        )
+        from vsem_eb_ss.geometry.shapes import Box
+        from vsem_eb_ss.geometry.volume import GeoManager, GeoVolume
+        from vsem_eb_ss.materials import GeoMedium, MaterialCategory, get_material
+
+        pipe = SimulationPipeline()
+
+        def _assert_all_roi_pixels_vacuum(gm: GeoManager, sc: ScanConfig, z_val: float) -> None:
+            comp = gm.compile()
+            nav = Navigator(comp)
+            ox, oy = sc.origin_nm
+            px = sc.pixel_size_nm
+            for ix in range(sc.nx):
+                for iy in range(sc.ny):
+                    x = ox + (ix + 0.5) * px
+                    y = oy + (iy + 0.5) * px
+                    _, mid = nav.locate_point(np.array([x, y, z_val], dtype=np.float64))
+                    assert comp.medium_map[mid].material.category == MaterialCategory.VACUUM, (
+                        f"Pixel ({ix},{iy}) at ({x},{y},{z_val}) landed in "
+                        f"{comp.medium_map[mid].material.name}"
+                    )
+
+        # Off-center DefectParticle (z in [0, 30]): center & corners miss particle, interior hits Au
+        gm_dp = DefectParticle(diameter_nm=30.0, center_xy_nm=(30.0, 0.0)).build()
+        sc_dp = ScanConfig(
+            nx=12,
+            ny=12,
+            pixel_size_nm=10.0,
+            origin_nm=(-60.0, -60.0),
+            dwell_time_ns=50.0,
+            beam_current_pA=100.0,
+        )
+        z_dp = pipe._resolve_safe_emission_z_nm(gm_dp, sc_dp, 15.0)
+        assert z_dp > 30.0
+        _assert_all_roi_pixels_vacuum(gm_dp, sc_dp, z_dp)
+
+        # 2-bar MetalLine grating (z in [0, 60]): center & corners miss Cu bars, interior hits Cu
+        gm_ml = MetalLine(width_nm=20.0, height_nm=60.0, n_lines=2, pitch_nm=80.0).build()
+        sc_ml = ScanConfig(
+            nx=16,
+            ny=4,
+            pixel_size_nm=10.0,
+            origin_nm=(-80.0, -20.0),
+            dwell_time_ns=50.0,
+            beam_current_pA=100.0,
+        )
+        z_ml = pipe._resolve_safe_emission_z_nm(gm_ml, sc_ml, 30.0)
+        assert z_ml > 60.0
+        _assert_all_roi_pixels_vacuum(gm_ml, sc_ml, z_ml)
+
+        # WaferStack(top_z_nm=100.0) with req_z=-200.0 (below wafer)
+        gm_ws = WaferStack(layers=[("Si", 200.0)], top_z_nm=100.0).build()
+        sc_ws = ScanConfig(
+            nx=4,
+            ny=4,
+            pixel_size_nm=5.0,
+            origin_nm=(-10.0, -10.0),
+            dwell_time_ns=100.0,
+            beam_current_pA=10.0,
+        )
+        z_ws = pipe._resolve_safe_emission_z_nm(gm_ws, sc_ws, -200.0)
+        assert z_ws > 100.0
+        _assert_all_roi_pixels_vacuum(gm_ws, sc_ws, z_ws)
+
+        # Compact flat Si wafer with upper detector (z in [205, 215]): req=-200 adjusts into (0, 205),
+        # while valid req=100.0 is preserved unchanged.
+        gm_flat = GeoManager("compact_flat_wafer")
+        vac_med = GeoMedium("vac", material=get_material("Vacuum"))
+        si_med = GeoMedium("si", material=get_material("Si"))
+        det_med = GeoMedium("det", material=get_material("Si"), is_sensitive_detector=True)
+        w = GeoVolume("world", Box(600.0, 600.0, 600.0), vac_med)
+        gm_flat.set_top_volume(w)
+        w.add_node(GeoVolume("sub", Box(200.0, 200.0, 100.0), si_med), copy_number=1, translation=(0.0, 0.0, -50.0))
+        w.add_node(GeoVolume("det", Box(300.0, 300.0, 10.0), det_med), copy_number=1, translation=(0.0, 0.0, 210.0))
+        gm_flat.close_geometry()
+
+        z_flat_neg = pipe._resolve_safe_emission_z_nm(gm_flat, sc_ws, -200.0)
+        assert 0.0 < z_flat_neg < 205.0
+        _assert_all_roi_pixels_vacuum(gm_flat, sc_ws, z_flat_neg)
+        assert math.isclose(
+            pipe._resolve_safe_emission_z_nm(gm_flat, sc_ws, 100.0), 100.0, abs_tol=1e-9
+        )
+
+        # Trench cavity with req_z=-20.0 (inside etched cavity below z_specimen_top=0.0)
+        gm_tr = Trench(width_nm=50.0, depth_nm=100.0).build()
+        sc_tr = ScanConfig(
+            nx=4,
+            ny=4,
+            pixel_size_nm=4.0,
+            origin_nm=(-8.0, -8.0),
+            dwell_time_ns=50.0,
+            beam_current_pA=10.0,
+        )
+        z_tr = pipe._resolve_safe_emission_z_nm(gm_tr, sc_tr, -20.0)
+        assert z_tr > 0.0
+        _assert_all_roi_pixels_vacuum(gm_tr, sc_tr, z_tr)
+
+    def test_resolve_safe_emission_z_rejects_flush_obstacle_and_solid_top(self) -> None:
+        from vsem_eb_ss.geometry.shapes import Box
+        from vsem_eb_ss.geometry.volume import GeoManager, GeoVolume
+        from vsem_eb_ss.materials import GeoMedium, get_material
+
+        pipe = SimulationPipeline()
+        sc = ScanConfig(
+            nx=4,
+            ny=4,
+            pixel_size_nm=5.0,
+            origin_nm=(-10.0, -10.0),
+            dwell_time_ns=50.0,
+            beam_current_pA=10.0,
+        )
+
+        # Case 1: flush_detector (substrate z in [-100, 0], flush sensitive detector z in [0, 10])
+        gm_flush = GeoManager("flush_detector")
+        vac_med = GeoMedium("vac", material=get_material("Vacuum"))
+        si_med = GeoMedium("si", material=get_material("Si"))
+        det_med = GeoMedium("det", material=get_material("Si"), is_sensitive_detector=True)
+        w1 = GeoVolume("world", Box(200.0, 200.0, 200.0), vac_med)
+        gm_flush.set_top_volume(w1)
+        w1.add_node(GeoVolume("sub", Box(200.0, 200.0, 100.0), si_med), copy_number=1, translation=(0.0, 0.0, -50.0))
+        w1.add_node(GeoVolume("det", Box(200.0, 200.0, 10.0), det_med), copy_number=1, translation=(0.0, 0.0, 5.0))
+        gm_flush.close_geometry()
+
+        with pytest.raises(ValueError, match="No unobstructed vacuum emission height found"):
+            pipe._resolve_safe_emission_z_nm(gm_flush, sc, 50.0)
+
+        # Case 2: solid_top (substrate z in [0, 100], world z in [-100, 100])
+        gm_solid_top = GeoManager("solid_top")
+        w2 = GeoVolume("world", Box(200.0, 200.0, 200.0), vac_med)
+        gm_solid_top.set_top_volume(w2)
+        w2.add_node(GeoVolume("sub", Box(200.0, 200.0, 100.0), si_med), copy_number=1, translation=(0.0, 0.0, 50.0))
+        gm_solid_top.close_geometry()
+
+        for req_z in (-50.0, 200.0):
+            with pytest.raises(ValueError, match="No unobstructed vacuum emission height found"):
+                pipe._resolve_safe_emission_z_nm(gm_solid_top, sc, req_z)
+
+
+

@@ -10,6 +10,7 @@ from vsem_eb_ss.core.backend import (
     is_cuda_available,
     is_cudasim_enabled,
     is_cupy_available,
+    resolve_backend,
     select_backend,
     to_numpy,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "is_cuda_available",
     "is_cudasim_enabled",
     "is_cupy_available",
+    "resolve_backend",
     "select_backend",
     "to_numpy",
     "SCHEMA_VERSION",

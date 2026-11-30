@@ -22,6 +22,7 @@ def test_t2_etd_al_dead_layer_cutoff_zero_photons(
 ) -> None:
     """Feature #24: Sub-dead-layer energy (V_scint=0, E < E_dead) yields zero scintillation signal."""
     from tests.e2e.helpers import make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.etd import ETDDetector
 
@@ -40,6 +41,7 @@ def test_t2_etd_negative_grid_bias_repels_se_passes_bse(
 ) -> None:
     """Feature #24: ETD at V_grid = -50 V repels 10 eV SEs while collecting 5 keV BSEs."""
     from tests.e2e.helpers import make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.etd import ETDDetector
 
@@ -61,7 +63,12 @@ def test_t2_high_scan_rate_rc_bandwidth_streaking_tail(
     rng: Any,
 ) -> None:
     """Features #24, #26: Fast 20 ns dwell produces stronger RC streaking tail than slow 2000 ns dwell."""
-    from tests.e2e.helpers import make_scan_config, make_synthetic_hits, measure_fast_axis_tail_ratio
+    from tests.e2e.helpers import (
+        make_scan_config,
+        make_synthetic_hits,
+        measure_fast_axis_tail_ratio,
+    )
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.etd import ETDDetector
 
@@ -97,6 +104,7 @@ def test_t2_adc_saturation_flag_and_uint16_clamping(
 ) -> None:
     """Feature #24: Extreme hit burst clamps uint16 ADC at 65535 without wraparound and sets saturated=True."""
     from tests.e2e.helpers import make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.etd import ETDDetector
 
@@ -123,6 +131,7 @@ def test_t2_ssd_bse_low_kv_dead_layer_cutoff(
     """Feature #26: Low-kV BSE hits below SSD dead-layer threshold E_th=1500 eV yield zero e-h pairs."""
     import numpy as np
     from tests.e2e.helpers import make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.bse_ssd import SSDBSEDetector
 
@@ -147,6 +156,7 @@ def test_t2_ssd_bse_flat_wafer_a_minus_b_zero_mean_symmetry(
     """Feature #26: Symmetric 4-quadrant BSE illumination yields statistically zero-mean A-B topo signal."""
     import numpy as np
     from tests.e2e.helpers import make_scan_config, make_synthetic_hits
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.detectors.bse_ssd import SSDBSEDetector
 

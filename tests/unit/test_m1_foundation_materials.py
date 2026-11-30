@@ -337,6 +337,23 @@ class TestElementsAndMaterials:
         assert mix.atom_fractions["Si"] == pytest.approx(1.0 / 3.0)
         assert mix.atom_fractions["O"] == pytest.approx(2.0 / 3.0)
 
+    def test_geo_mixture_add_element_rejects_mixed_modes(self) -> None:
+        mix_a = GeoMixture(name="mix_a", density_g_cm3=2.2)
+        mix_a.add_element("Si", natoms=1)
+        with pytest.raises(ValueError, match="Cannot mix"):
+            mix_a.add_element("O", weight_fraction=0.5)
+
+        mix_b = GeoMixture(name="mix_b", density_g_cm3=2.2)
+        mix_b.add_element("Si", weight_fraction=0.47)
+        with pytest.raises(ValueError, match="Cannot mix"):
+            mix_b.add_element("O", natoms=2)
+        with pytest.raises(ValueError, match="exceed 1.0"):
+            mix_b.add_element("O", weight_fraction=0.70)
+        # Atomic failure preserves previous valid weight_fraction state
+        mix_b.add_element("O", weight_fraction=0.53)
+        assert mix_b.weight_fractions["Si"] == pytest.approx(0.47)
+        assert mix_b.weight_fractions["O"] == pytest.approx(0.53)
+
     def test_yaml_roundtrip_material_and_medium(self, tmp_path: Path) -> None:
         sio2 = get_material("SiO2")
         yaml_str = sio2.to_yaml()

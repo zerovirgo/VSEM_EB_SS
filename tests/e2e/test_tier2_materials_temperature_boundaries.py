@@ -16,6 +16,7 @@ pytestmark = pytest.mark.tier2
 def test_t2_frohlich_lo_phonon_threshold_no_nan_or_domain_error(rng: Any) -> None:
     """Feature #5: Fröhlich LO phonon threshold E ~ hbar*omega_LO produces no NaN or domain error."""
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.materials.cross_sections import MaterialCrossSections
     from vsem_eb_ss.materials.library import get_material
 
@@ -34,6 +35,7 @@ def test_t2_frohlich_lo_phonon_threshold_no_nan_or_domain_error(rng: Any) -> Non
 def test_t2_cryo_77k_bose_einstein_and_arrhenius_underflow_guard() -> None:
     """Feature #7: Cryo 77 K Bose-Einstein and Arrhenius E_t/(k_B T) > 300 never underflow to NaN/Inf."""
     from tests.e2e.helpers import assert_finite
+
     from vsem_eb_ss.charging.transport import ChargeTransportModel
     from vsem_eb_ss.materials.cross_sections import MaterialCrossSections
     from vsem_eb_ss.materials.library import get_material

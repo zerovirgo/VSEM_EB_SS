@@ -9,9 +9,8 @@ from __future__ import annotations
 
 import inspect
 import re
-from pathlib import Path
-from typing import Any, Iterable, Sequence
-
+from collections.abc import Sequence
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Security / Secret Pattern Helpers (constructed dynamically to avoid self-hits)
@@ -173,6 +172,7 @@ def make_primary_events(
 ) -> list[Any]:
     """Build deterministic BeamEvent objects following PROJECT.md schema."""
     import numpy as np
+
     from vsem_eb_ss.core.schema import BeamEvent
 
     nx, ny = grid_xy
@@ -213,6 +213,7 @@ def make_synthetic_hits(
 ) -> list[Any]:
     """Create controlled DetectorSimHit records for deterministic DIGI testing."""
     import numpy as np
+
     from vsem_eb_ss.core.schema import DetectorSimHit
 
     nx, ny = shape_xy

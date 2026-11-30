@@ -29,6 +29,7 @@ def test_t3_cmssw_hit_persistence_and_instant_redigitization_sweep(
     """Pair 6: Persist HITs once to .root/.parquet/.h5 and sweep DIGI settings deterministically in <1s."""
     import numpy as np
     from tests.e2e.helpers import make_scan_config
+
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.pipeline.io import load_root, save_hdf5, save_parquet, save_root
     from vsem_eb_ss.pipeline.runner import PipelineConfig, SimulationPipeline
@@ -89,6 +90,7 @@ def test_t3_pixel_resolution_0p1_to_10nm_vs_aberrated_psf_edge_sharpness(
         make_scan_config,
         measure_edge_width_20_80_nm,
     )
+
     from vsem_eb_ss.detectors.etd import ETDDetector
     from vsem_eb_ss.pipeline.runner import PipelineConfig, SimulationPipeline
 
@@ -158,6 +160,7 @@ def test_t3_cpu_deterministic_seed_and_genealogy_integrity(sio2_on_si_geo: Any) 
     """Pair 8a: CPU transport with identical seed is deterministic and satisfies 100% genealogy invariants."""
     import numpy as np
     from tests.e2e.helpers import assert_valid_genealogy, make_primary_events
+
     from vsem_eb_ss.fields.em_fields import UniformElectricField
     from vsem_eb_ss.transport.engine import TransportEngine
 
@@ -183,7 +186,9 @@ def test_t3_cpu_deterministic_seed_and_genealogy_integrity(sio2_on_si_geo: Any) 
 def test_t3_cpu_vs_cudasim_transport_parity(repo_root: Path) -> None:
     """Pair 8b: Subprocess with NUMBA_ENABLE_CUDASIM=1 matches CPU transport yields within MC variance."""
     import math
+
     from tests.e2e.helpers import build_flat_wafer_geometry, make_primary_events
+
     from vsem_eb_ss.core.schema import ParticleSpecies
     from vsem_eb_ss.transport.engine import TransportEngine
 

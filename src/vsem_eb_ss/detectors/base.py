@@ -186,6 +186,7 @@ def apply_dead_time(
     hits: Sequence[DetectorSimHit],
     dead_time_ns: float,
     mode: str = "non_paralyzable",
+    scan_config: ScanConfig | None = None,
 ) -> tuple[list[DetectorSimHit], int]:
     """Filter chronologically ordered hits through a detector dead-time model.
 
@@ -199,6 +200,10 @@ def apply_dead_time(
         Either ``"non_paralyzable"`` (fixed dead window after each accepted hit)
         or ``"paralyzable"`` (every arriving hit—accepted or not—extends the
         dead window by ``dead_time_ns``).
+    scan_config
+        Optional scan configuration used to place multi-pixel hits whose
+        ``tof_ns`` values are relative flight times (span ``<= dwell_time_ns``)
+        onto the scan timeline so distinct pixels are not collapsed as simultaneous.
 
     Returns
     -------
@@ -212,13 +217,61 @@ def apply_dead_time(
     if dead_time_ns == 0.0 or not hits:
         return list(hits), 0
 
-    ordered = sorted(hits, key=lambda h: (h.tof_ns, h.hit_id))
+    use_scan_offset = False
+    if scan_config is not None and len(hits) > 1:
+        distinct_pixels = {(int(h.pixel_ix), int(h.pixel_iy)) for h in hits}
+        if len(distinct_pixels) > 1:
+            min_tof = min(float(h.tof_ns) for h in hits)
+            max_tof = max(float(h.tof_ns) for h in hits)
+            if (max_tof - min_tof) <= scan_config.dwell_time_ns:
+                use_scan_offset = True
+
+    if use_scan_offset and scan_config is not None:
+        order = pixel_scan_order(scan_config)
+        pix_start: dict[tuple[int, int], float] = {}
+        t_cursor = 0.0
+        prev_iy = int(order[0, 1]) if len(order) > 0 else 0
+        for k in range(len(order)):
+            ix = int(order[k, 0])
+            iy = int(order[k, 1])
+            if k > 0 and iy != prev_iy:
+                t_cursor += scan_config.flyback_time_ns
+            pix_start[(ix, iy)] = t_cursor
+            t_cursor += scan_config.dwell_time_ns
+            prev_iy = iy
+
+        events_per_pix: dict[tuple[int, int], dict[int, int]] = {}
+        for h in hits:
+            key = (int(h.pixel_ix), int(h.pixel_iy))
+            ev_map = events_per_pix.setdefault(key, {})
+            ev_id = int(h.event_id)
+            if ev_id not in ev_map:
+                ev_map[ev_id] = 0
+        for ev_map in events_per_pix.values():
+            for ev_rank, ev_id in enumerate(sorted(ev_map.keys())):
+                ev_map[ev_id] = ev_rank
+
+        timed_hits: list[tuple[float, int, DetectorSimHit]] = []
+        for h in hits:
+            key = (int(h.pixel_ix), int(h.pixel_iy))
+            ev_map = events_per_pix[key]
+            ev_rank = ev_map[int(h.event_id)]
+            n_unique_events = max(len(ev_map), 1)
+            t_base = pix_start.get(key, 0.0)
+            t_intra = (ev_rank + 0.5) * (scan_config.dwell_time_ns / n_unique_events)
+            timed_hits.append((t_base + t_intra + float(h.tof_ns), h.hit_id, h))
+        timed_hits.sort(key=lambda item: (item[0], item[1]))
+    else:
+        timed_hits = sorted(
+            ((float(h.tof_ns), h.hit_id, h) for h in hits),
+            key=lambda item: (item[0], item[1]),
+        )
+
     accepted: list[DetectorSimHit] = []
     lost = 0
     busy_until = -math.inf
 
-    for hit in ordered:
-        t = float(hit.tof_ns)
+    for t, _hid, hit in timed_hits:
         if t >= busy_until:
             accepted.append(hit)
             busy_until = t + dead_time_ns
