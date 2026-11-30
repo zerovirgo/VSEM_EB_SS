@@ -1,0 +1,103 @@
+"""ROOT TGeo-inspired 3D CSG/mesh geometry, semiconductor macros, and BVH navigator."""
+
+from __future__ import annotations
+
+from vsem_eb_ss.geometry.navigator import (
+    CompiledGeometry,
+    Navigator,
+    bvh_find_next_boundaries_batch,
+    bvh_find_next_boundary_single,
+    bvh_locate_point_single,
+    bvh_locate_points_batch,
+    bvh_ray_intersect_single,
+    bvh_safety_distance_single,
+    bvh_safety_distances_batch,
+    compile_geometry,
+)
+from vsem_eb_ss.geometry.semiconductor import (
+    ChamberBuilder,
+    ContactHole,
+    DefectParticle,
+    FinFET,
+    MetalLine,
+    Trench,
+    Via,
+    VolumeRole,
+    WaferStack,
+)
+from vsem_eb_ss.geometry.shapes import (
+    AREA_TOL_NM2,
+    INF_DIST,
+    SURFACE_TOL_NM,
+    BoolOp,
+    Box,
+    CompositeShape,
+    Cone,
+    ExtrudedPolygon,
+    GeoShape,
+    Sphere,
+    TessellatedMesh,
+    Tube,
+)
+from vsem_eb_ss.geometry.volume import (
+    GeoManager,
+    GeoNode,
+    GeoVolume,
+    OverlapError,
+    OverlapRecord,
+    compose_transform,
+    identity_matrix,
+    rotation_x_matrix,
+    rotation_y_matrix,
+    rotation_z_matrix,
+    translation_matrix,
+)
+
+__all__ = [
+    # shapes
+    "AREA_TOL_NM2",
+    "BoolOp",
+    "Box",
+    "CompositeShape",
+    "Cone",
+    "ExtrudedPolygon",
+    "GeoShape",
+    "INF_DIST",
+    "SURFACE_TOL_NM",
+    "Sphere",
+    "TessellatedMesh",
+    "Tube",
+    # volume
+    "GeoManager",
+    "GeoNode",
+    "GeoVolume",
+    "OverlapError",
+    "OverlapRecord",
+    "compose_transform",
+    "identity_matrix",
+    "rotation_x_matrix",
+    "rotation_y_matrix",
+    "rotation_z_matrix",
+    "translation_matrix",
+    # semiconductor & chamber
+    "ChamberBuilder",
+    "ContactHole",
+    "DefectParticle",
+    "FinFET",
+    "MetalLine",
+    "Trench",
+    "Via",
+    "VolumeRole",
+    "WaferStack",
+    # navigator
+    "CompiledGeometry",
+    "Navigator",
+    "bvh_find_next_boundaries_batch",
+    "bvh_find_next_boundary_single",
+    "bvh_locate_point_single",
+    "bvh_locate_points_batch",
+    "bvh_ray_intersect_single",
+    "bvh_safety_distance_single",
+    "bvh_safety_distances_batch",
+    "compile_geometry",
+]

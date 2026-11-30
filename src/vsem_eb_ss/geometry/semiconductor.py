@@ -1,0 +1,1320 @@
+"""Parametric zero-overlap semiconductor structure & physical SEM/EBI chamber builders.
+
+Global coordinate convention (shared with M3/M4/M5/M6):
+- Length in ``nm``, angles in ``deg``, voltage in ``V``.
+- ``z = 0.0 nm`` is the nominal wafer top surface.
+- ``+z`` points upward into the vacuum chamber toward the pole piece and primary column.
+- Planar wafer layers and recessed features occupy ``z <= 0``; protruding structures sit on ``z >= 0``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import Any
+
+import numpy as np
+import trimesh
+
+from vsem_eb_ss.geometry.shapes import (
+    Box,
+    Cone,
+    ExtrudedPolygon,
+    Sphere,
+    TessellatedMesh,
+    Tube,
+)
+from vsem_eb_ss.geometry.volume import (
+    GeoManager,
+    GeoVolume,
+    identity_matrix,
+    rotation_x_matrix,
+    rotation_y_matrix,
+    translation_matrix,
+)
+from vsem_eb_ss.materials import VACUUM, GeoMaterial, GeoMedium, get_material
+
+
+class VolumeRole(IntEnum):
+    """Semantic role tag compiled into ``CompiledGeometry.node_role`` for M4/M5."""
+
+    VACUUM = 0
+    SPECIMEN = 1
+    STAGE = 2
+    CHAMBER_WALL = 3
+    POLE_PIECE = 4
+    APERTURE = 5
+    DETECTOR = 6
+    DETECTOR_HOUSING = 7
+
+
+def _resolve_material(mat: str | GeoMaterial) -> GeoMaterial:
+    if isinstance(mat, GeoMaterial):
+        return mat
+    if isinstance(mat, str):
+        return get_material(mat)
+    raise TypeError(f"Expected material name (str) or GeoMaterial, got {type(mat).__name__}")
+
+
+def _ensure_vacuum_medium(manager: GeoManager) -> GeoMedium:
+    if 0 in manager.media and manager.media[0].material.name.lower() == "vacuum":
+        return manager.media[0]
+    return manager.create_medium(
+        name="Vacuum",
+        material=VACUUM,
+        medium_id=0,
+        charging_enabled=False,
+    )
+
+
+def _create_world_if_needed(
+    manager: GeoManager | None,
+    parent: GeoVolume | None,
+    world_lx: float,
+    world_ly: float,
+    world_z_min: float,
+    world_z_max: float,
+    manager_name: str,
+) -> tuple[GeoManager, GeoVolume, bool]:
+    if manager is not None and parent is not None:
+        return manager, parent, False
+    mgr = manager if manager is not None else GeoManager(name=manager_name)
+    vac_med = _ensure_vacuum_medium(mgr)
+    lz = max(world_z_max - world_z_min, 10.0)
+    z_mid = 0.5 * (world_z_min + world_z_max)
+    # World Box is centered at (0, 0, 0) in local frame; make it symmetric enough to enclose [z_min, z_max]
+    half_z = max(abs(world_z_min), abs(world_z_max), 0.5 * lz)
+    if mgr.top_volume is None:
+        world = GeoVolume(
+            name="World",
+            shape=Box(world_lx, world_ly, 2.0 * half_z),
+            medium=vac_med,
+            metadata={"role": int(VolumeRole.VACUUM), "z_center_hint": z_mid},
+        )
+        mgr.set_top_volume(world)
+    assert mgr.top_volume is not None
+    target_parent = parent if parent is not None else mgr.top_volume
+    return mgr, target_parent, True
+
+
+def _make_medium(
+    manager: GeoManager,
+    name: str,
+    material: str | GeoMaterial,
+    **kwargs: Any,
+) -> GeoMedium:
+    mat = _resolve_material(material)
+    return manager.create_medium(name=name, material=mat, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# 1. WaferStack
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class WaferStack:
+    """Planar multi-layer wafer stack ordered top-to-bottom from ``top_z_nm``."""
+
+    layers: Sequence[tuple[str, str | GeoMaterial, float]]
+    width_x_nm: float = 1000.0
+    width_y_nm: float = 1000.0
+    grounded_substrate: bool = True
+    substrate_bias_V: float = 0.0
+    top_z_nm: float = 0.0
+    world_margin_nm: float = 500.0
+
+    def __post_init__(self) -> None:
+        if not self.layers:
+            raise ValueError("WaferStack requires at least one layer")
+        if self.width_x_nm <= 0.0 or self.width_y_nm <= 0.0:
+            raise ValueError("WaferStack width_x_nm and width_y_nm must be positive")
+        if self.world_margin_nm <= 0.0:
+            raise ValueError("WaferStack world_margin_nm must be positive")
+        for idx, entry in enumerate(self.layers):
+            if len(entry) != 3:
+                raise ValueError(f"Layer {idx} must be (name, material, thickness_nm)")
+            lname, mat, thick = entry
+            if not lname or not isinstance(lname, str):
+                raise ValueError(f"Layer {idx} name must be a non-empty string")
+            _resolve_material(mat)
+            if float(thick) <= 0.0:
+                raise ValueError(f"Layer {lname!r} thickness must be positive, got {thick}")
+
+    @property
+    def total_thickness_nm(self) -> float:
+        return float(sum(float(t) for _, _, t in self.layers))
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return float(self.top_z_nm) - self.total_thickness_nm
+
+    def build(
+        self,
+        manager: GeoManager | None = None,
+        parent: GeoVolume | None = None,
+    ) -> GeoManager:
+        mgr, target, _ = _create_world_if_needed(
+            manager,
+            parent,
+            world_lx=self.width_x_nm + 2.0 * self.world_margin_nm,
+            world_ly=self.width_y_nm + 2.0 * self.world_margin_nm,
+            world_z_min=self.bottom_z_nm - self.world_margin_nm,
+            world_z_max=self.top_z_nm + self.world_margin_nm,
+            manager_name="WaferStack",
+        )
+        z_cursor = float(self.top_z_nm)
+        n_layers = len(self.layers)
+        for i, (lname, mat, thick) in enumerate(self.layers):
+            t = float(thick)
+            is_sub = i == n_layers - 1
+            med_kwargs: dict[str, Any] = {}
+            if is_sub and self.grounded_substrate:
+                med_kwargs["is_floating_conductor"] = False
+                med_kwargs["bias_voltage_V"] = float(self.substrate_bias_V)
+                med_kwargs["charging_enabled"] = False
+            med = _make_medium(mgr, f"Med_{lname}_{i}", mat, **med_kwargs)
+            vol = GeoVolume(
+                name=lname,
+                shape=Box(self.width_x_nm, self.width_y_nm, t),
+                medium=med,
+                metadata={"role": int(VolumeRole.SPECIMEN), "layer_index": i},
+            )
+            z_center = z_cursor - 0.5 * t
+            target.add_node(vol, copy_id=i, transform_4x4=translation_matrix(0.0, 0.0, z_center))
+            z_cursor -= t
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+# ---------------------------------------------------------------------------
+# 2. Trench (Straight & Tapered Sidewall)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Trench:
+    """Line trench (straight or tapered sidewall) etched into a dielectric on substrate."""
+
+    width_nm: float = 50.0
+    depth_nm: float = 100.0
+    length_nm: float = 400.0
+    sidewall_angle_deg: float = 90.0
+    dielectric_material: str | GeoMaterial = "SiO2"
+    substrate_material: str | GeoMaterial = "Si"
+    dielectric_thickness_nm: float | None = None
+    substrate_thickness_nm: float = 300.0
+    wafer_width_x_nm: float = 400.0
+    fill_material: str | GeoMaterial | None = None
+    grounded_substrate: bool = True
+    world_margin_nm: float = 300.0
+
+    def __post_init__(self) -> None:
+        if self.width_nm <= 0.0 or self.depth_nm <= 0.0 or self.length_nm <= 0.0:
+            raise ValueError("Trench width_nm, depth_nm, length_nm must be positive")
+        if self.substrate_thickness_nm <= 0.0 or self.world_margin_nm <= 0.0:
+            raise ValueError("Trench substrate_thickness_nm and world_margin_nm must be positive")
+        if self.wafer_width_x_nm <= self.width_nm:
+            raise ValueError("wafer_width_x_nm must exceed trench width_nm")
+        if not (45.0 < self.sidewall_angle_deg <= 90.0):
+            raise ValueError("sidewall_angle_deg must be in (45.0, 90.0]")
+        h_diel = self.depth_nm if self.dielectric_thickness_nm is None else float(self.dielectric_thickness_nm)
+        if h_diel < self.depth_nm:
+            raise ValueError("dielectric_thickness_nm must be >= depth_nm")
+        self._h_diel = h_diel
+        if self.bottom_width_nm <= 0.0:
+            raise ValueError(
+                f"Tapered trench pinches off: bottom_width_nm={self.bottom_width_nm:.3f} <= 0"
+            )
+        _resolve_material(self.dielectric_material)
+        _resolve_material(self.substrate_material)
+        if self.fill_material is not None:
+            _resolve_material(self.fill_material)
+
+    @property
+    def bottom_width_nm(self) -> float:
+        if abs(self.sidewall_angle_deg - 90.0) < 1.0e-6:
+            return float(self.width_nm)
+        dx = self.depth_nm / math.tan(math.radians(self.sidewall_angle_deg))
+        return float(self.width_nm - 2.0 * dx)
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return -(self._h_diel + self.substrate_thickness_nm)
+
+    def build(
+        self,
+        manager: GeoManager | None = None,
+        parent: GeoVolume | None = None,
+    ) -> GeoManager:
+        mgr, target, _ = _create_world_if_needed(
+            manager,
+            parent,
+            world_lx=self.wafer_width_x_nm + 2.0 * self.world_margin_nm,
+            world_ly=self.length_nm + 2.0 * self.world_margin_nm,
+            world_z_min=self.bottom_z_nm - self.world_margin_nm,
+            world_z_max=self.world_margin_nm,
+            manager_name="Trench",
+        )
+        lx = self.wafer_width_x_nm
+        ly = self.length_nm
+        depth = self.depth_nm
+        h_diel = self._h_diel
+        h_sub = self.substrate_thickness_nm
+
+        sub_med = _make_medium(
+            mgr,
+            "Med_TrenchSubstrate",
+            self.substrate_material,
+            is_floating_conductor=False,
+            charging_enabled=not self.grounded_substrate,
+        )
+        diel_med = _make_medium(mgr, "Med_TrenchDielectric", self.dielectric_material)
+
+        # Substrate
+        sub_vol = GeoVolume(
+            "Trench_Substrate",
+            Box(lx, ly, h_sub),
+            sub_med,
+            metadata={"role": int(VolumeRole.SPECIMEN)},
+        )
+        target.add_node(sub_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -h_diel - 0.5 * h_sub))
+
+        # Optional dielectric floor below trench bottom
+        if h_diel > depth + 1.0e-9:
+            floor_h = h_diel - depth
+            floor_vol = GeoVolume(
+                "Trench_DielectricFloor",
+                Box(lx, ly, floor_h),
+                diel_med,
+                metadata={"role": int(VolumeRole.SPECIMEN)},
+            )
+            target.add_node(
+                floor_vol,
+                copy_id=0,
+                transform_4x4=translation_matrix(0.0, 0.0, -depth - 0.5 * floor_h),
+            )
+
+        is_straight = abs(self.sidewall_angle_deg - 90.0) < 1.0e-6
+        if is_straight:
+            wall_w = 0.5 * (lx - self.width_nm)
+            cx_wall = 0.5 * (self.width_nm + wall_w)
+            left_vol = GeoVolume(
+                "Trench_WallLeft",
+                Box(wall_w, ly, depth),
+                diel_med,
+                metadata={"role": int(VolumeRole.SPECIMEN)},
+            )
+            right_vol = GeoVolume(
+                "Trench_WallRight",
+                Box(wall_w, ly, depth),
+                diel_med,
+                metadata={"role": int(VolumeRole.SPECIMEN)},
+            )
+            target.add_node(left_vol, copy_id=0, transform_4x4=translation_matrix(-cx_wall, 0.0, -0.5 * depth))
+            target.add_node(right_vol, copy_id=0, transform_4x4=translation_matrix(+cx_wall, 0.0, -0.5 * depth))
+
+            if self.fill_material is not None:
+                fill_med = _make_medium(mgr, "Med_TrenchFill", self.fill_material)
+                fill_vol = GeoVolume(
+                    "Trench_Fill",
+                    Box(self.width_nm, ly, depth),
+                    fill_med,
+                    metadata={"role": int(VolumeRole.SPECIMEN)},
+                )
+                target.add_node(fill_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -0.5 * depth))
+        else:
+            # Tapered trapezoidal walls in XZ plane via ExtrudedPolygon + Rx(+90 deg)
+            # Under Rx(+90): (x_loc, y_loc, z_loc) -> (x_loc, -z_loc, y_loc)
+            w_top = self.width_nm
+            w_bot = self.bottom_width_nm
+            rot_xz = rotation_x_matrix(90.0)
+
+            left_poly = np.array(
+                [
+                    [-0.5 * lx, -depth],
+                    [-0.5 * w_bot, -depth],
+                    [-0.5 * w_top, 0.0],
+                    [-0.5 * lx, 0.0],
+                ],
+                dtype=np.float64,
+            )
+            right_poly = np.array(
+                [
+                    [0.5 * w_bot, -depth],
+                    [0.5 * lx, -depth],
+                    [0.5 * lx, 0.0],
+                    [0.5 * w_top, 0.0],
+                ],
+                dtype=np.float64,
+            )
+            left_vol = GeoVolume(
+                "Trench_WallLeft",
+                ExtrudedPolygon(left_poly, dz=ly),
+                diel_med,
+                metadata={"role": int(VolumeRole.SPECIMEN)},
+            )
+            right_vol = GeoVolume(
+                "Trench_WallRight",
+                ExtrudedPolygon(right_poly, dz=ly),
+                diel_med,
+                metadata={"role": int(VolumeRole.SPECIMEN)},
+            )
+            target.add_node(left_vol, copy_id=0, transform_4x4=rot_xz)
+            target.add_node(right_vol, copy_id=0, transform_4x4=rot_xz)
+
+            if self.fill_material is not None:
+                fill_poly = np.array(
+                    [
+                        [-0.5 * w_bot, -depth],
+                        [0.5 * w_bot, -depth],
+                        [0.5 * w_top, 0.0],
+                        [-0.5 * w_top, 0.0],
+                    ],
+                    dtype=np.float64,
+                )
+                fill_med = _make_medium(mgr, "Med_TrenchFill", self.fill_material)
+                fill_vol = GeoVolume(
+                    "Trench_Fill",
+                    ExtrudedPolygon(fill_poly, dz=ly),
+                    fill_med,
+                    metadata={"role": int(VolumeRole.SPECIMEN)},
+                )
+                target.add_node(fill_vol, copy_id=0, transform_4x4=rot_xz)
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+# ---------------------------------------------------------------------------
+# 3. Via (Grounded or Floating for Passive Voltage Contrast)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Via:
+    """Cylindrical or tapered metal via embedded in dielectric (grounded or floating PVC)."""
+
+    diameter_nm: float = 50.0
+    depth_nm: float = 120.0
+    bottom_diameter_nm: float | None = None
+    via_material: str | GeoMaterial = "Cu"
+    dielectric_material: str | GeoMaterial = "SiO2"
+    substrate_material: str | GeoMaterial = "Si"
+    grounded: bool = True
+    bottom_gap_nm: float | None = None
+    bias_voltage_V: float = 0.0
+    dielectric_thickness_nm: float | None = None
+    substrate_thickness_nm: float = 300.0
+    wafer_width_nm: float = 400.0
+    world_margin_nm: float = 300.0
+
+    def __post_init__(self) -> None:
+        if self.diameter_nm <= 0.0 or self.depth_nm <= 0.0:
+            raise ValueError("Via diameter_nm and depth_nm must be positive")
+        d_bot = self.diameter_nm if self.bottom_diameter_nm is None else float(self.bottom_diameter_nm)
+        if d_bot <= 0.0:
+            raise ValueError("Via bottom_diameter_nm must be positive")
+        self._d_bot = d_bot
+        if self.wafer_width_nm <= max(self.diameter_nm, d_bot):
+            raise ValueError("wafer_width_nm must exceed via diameter")
+        if self.substrate_thickness_nm <= 0.0 or self.world_margin_nm <= 0.0:
+            raise ValueError("substrate_thickness_nm and world_margin_nm must be positive")
+
+        if self.grounded:
+            self._eff_gap = 0.0
+        else:
+            gap = 20.0 if self.bottom_gap_nm is None else float(self.bottom_gap_nm)
+            if gap <= 0.0:
+                raise ValueError("Floating Via requires positive bottom_gap_nm")
+            self._eff_gap = gap
+
+        min_diel = self.depth_nm + self._eff_gap
+        h_diel = min_diel if self.dielectric_thickness_nm is None else float(self.dielectric_thickness_nm)
+        if h_diel < min_diel - 1.0e-9:
+            raise ValueError(
+                f"dielectric_thickness_nm ({h_diel}) must be >= depth_nm + bottom_gap_nm ({min_diel})"
+            )
+        self._h_diel = h_diel
+        _resolve_material(self.via_material)
+        _resolve_material(self.dielectric_material)
+        _resolve_material(self.substrate_material)
+
+    @property
+    def effective_bottom_gap_nm(self) -> float:
+        return self._eff_gap
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return -(self._h_diel + self.substrate_thickness_nm)
+
+    def build(
+        self,
+        manager: GeoManager | None = None,
+        parent: GeoVolume | None = None,
+    ) -> GeoManager:
+        mgr, target, _ = _create_world_if_needed(
+            manager,
+            parent,
+            world_lx=self.wafer_width_nm + 2.0 * self.world_margin_nm,
+            world_ly=self.wafer_width_nm + 2.0 * self.world_margin_nm,
+            world_z_min=self.bottom_z_nm - self.world_margin_nm,
+            world_z_max=self.world_margin_nm,
+            manager_name="Via",
+        )
+        w = self.wafer_width_nm
+        h_diel = self._h_diel
+        h_sub = self.substrate_thickness_nm
+
+        sub_med = _make_medium(
+            mgr,
+            "Med_ViaSubstrate",
+            self.substrate_material,
+            is_floating_conductor=False,
+            charging_enabled=False,
+        )
+        diel_med = _make_medium(mgr, "Med_ViaDielectric", self.dielectric_material)
+        via_med = _make_medium(
+            mgr,
+            "Med_ViaCore",
+            self.via_material,
+            is_floating_conductor=not self.grounded,
+            bias_voltage_V=float(self.bias_voltage_V) if self.grounded else 0.0,
+            charging_enabled=not self.grounded,
+        )
+
+        sub_vol = GeoVolume(
+            "Via_Substrate",
+            Box(w, w, h_sub),
+            sub_med,
+            metadata={"role": int(VolumeRole.SPECIMEN)},
+        )
+        diel_vol = GeoVolume(
+            "Via_Dielectric",
+            Box(w, w, h_diel),
+            diel_med,
+            metadata={"role": int(VolumeRole.SPECIMEN)},
+        )
+
+        r_top = 0.5 * self.diameter_nm
+        r_bot = 0.5 * self._d_bot
+        via_shape: Tube | Cone = (
+            Tube(r_max=r_top, dz=self.depth_nm)
+            if abs(r_top - r_bot) < 1.0e-9
+            else Cone(r_bot=r_bot, r_top=r_top, dz=self.depth_nm)
+        )
+        via_vol = GeoVolume(
+            "Via_Core",
+            via_shape,
+            via_med,
+            metadata={"role": int(VolumeRole.SPECIMEN), "grounded": self.grounded},
+        )
+        # Dielectric local z spans [-h_diel/2, +h_diel/2] corresponding to world [-h_diel, 0]
+        # Via spans world [-depth_nm, 0] -> local z center = +h_diel/2 - depth_nm/2
+        via_z_local = 0.5 * (h_diel - self.depth_nm)
+        diel_vol.add_node(via_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, via_z_local))
+
+        target.add_node(sub_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -h_diel - 0.5 * h_sub))
+        target.add_node(diel_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -0.5 * h_diel))
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+# ---------------------------------------------------------------------------
+# 4. ContactHole (High-Aspect-Ratio)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ContactHole:
+    """High-aspect-ratio contact hole etched through dielectric to substrate, with optional liner."""
+
+    diameter_nm: float = 40.0
+    depth_nm: float = 400.0
+    bottom_diameter_nm: float | None = None
+    dielectric_material: str | GeoMaterial = "SiO2"
+    substrate_material: str | GeoMaterial = "Si"
+    substrate_thickness_nm: float = 300.0
+    wafer_width_nm: float = 400.0
+    liner_thickness_nm: float = 0.0
+    liner_material: str | GeoMaterial = "Si3N4"
+    world_margin_nm: float = 300.0
+
+    def __post_init__(self) -> None:
+        if self.diameter_nm <= 0.0 or self.depth_nm <= 0.0:
+            raise ValueError("ContactHole diameter_nm and depth_nm must be positive")
+        d_bot = self.diameter_nm if self.bottom_diameter_nm is None else float(self.bottom_diameter_nm)
+        if d_bot <= 0.0:
+            raise ValueError("ContactHole bottom_diameter_nm must be positive")
+        self._d_bot = d_bot
+        if self.liner_thickness_nm < 0.0:
+            raise ValueError("liner_thickness_nm must be >= 0")
+        outer_d = max(self.diameter_nm, d_bot) + 2.0 * self.liner_thickness_nm
+        if self.wafer_width_nm <= outer_d:
+            raise ValueError("wafer_width_nm must exceed hole outer diameter")
+        if self.substrate_thickness_nm <= 0.0 or self.world_margin_nm <= 0.0:
+            raise ValueError("substrate_thickness_nm and world_margin_nm must be positive")
+        _resolve_material(self.dielectric_material)
+        _resolve_material(self.substrate_material)
+        if self.liner_thickness_nm > 0.0:
+            _resolve_material(self.liner_material)
+
+    @property
+    def aspect_ratio(self) -> float:
+        return float(self.depth_nm / self.diameter_nm)
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return -(self.depth_nm + self.substrate_thickness_nm)
+
+    def build(
+        self,
+        manager: GeoManager | None = None,
+        parent: GeoVolume | None = None,
+    ) -> GeoManager:
+        mgr, target, _ = _create_world_if_needed(
+            manager,
+            parent,
+            world_lx=self.wafer_width_nm + 2.0 * self.world_margin_nm,
+            world_ly=self.wafer_width_nm + 2.0 * self.world_margin_nm,
+            world_z_min=self.bottom_z_nm - self.world_margin_nm,
+            world_z_max=self.world_margin_nm,
+            manager_name="ContactHole",
+        )
+        w = self.wafer_width_nm
+        depth = self.depth_nm
+        h_sub = self.substrate_thickness_nm
+
+        vac_med = _ensure_vacuum_medium(mgr)
+        sub_med = _make_medium(
+            mgr,
+            "Med_ContactSubstrate",
+            self.substrate_material,
+            is_floating_conductor=False,
+            charging_enabled=False,
+        )
+        diel_med = _make_medium(mgr, "Med_ContactDielectric", self.dielectric_material)
+
+        sub_vol = GeoVolume(
+            "ContactHole_Substrate",
+            Box(w, w, h_sub),
+            sub_med,
+            metadata={"role": int(VolumeRole.SPECIMEN)},
+        )
+        diel_vol = GeoVolume(
+            "ContactHole_Dielectric",
+            Box(w, w, depth),
+            diel_med,
+            metadata={"role": int(VolumeRole.SPECIMEN)},
+        )
+
+        r_top = 0.5 * self.diameter_nm
+        r_bot = 0.5 * self._d_bot
+        void_shape: Tube | Cone = (
+            Tube(r_max=r_top, dz=depth)
+            if abs(r_top - r_bot) < 1.0e-9
+            else Cone(r_bot=r_bot, r_top=r_top, dz=depth)
+        )
+        void_vol = GeoVolume(
+            "ContactHole_Void",
+            void_shape,
+            vac_med,
+            metadata={"role": int(VolumeRole.VACUUM)},
+        )
+
+        if self.liner_thickness_nm > 0.0:
+            liner_med = _make_medium(mgr, "Med_ContactLiner", self.liner_material)
+            lt = self.liner_thickness_nm
+            liner_shape: Tube | Cone = (
+                Tube(r_max=r_top + lt, dz=depth)
+                if abs(r_top - r_bot) < 1.0e-9
+                else Cone(r_bot=r_bot + lt, r_top=r_top + lt, dz=depth)
+            )
+            liner_vol = GeoVolume(
+                "ContactHole_Liner",
+                liner_shape,
+                liner_med,
+                metadata={"role": int(VolumeRole.SPECIMEN)},
+            )
+            liner_vol.add_node(void_vol, copy_id=0, transform_4x4=identity_matrix())
+            diel_vol.add_node(liner_vol, copy_id=0, transform_4x4=identity_matrix())
+        else:
+            diel_vol.add_node(void_vol, copy_id=0, transform_4x4=identity_matrix())
+
+        target.add_node(sub_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -depth - 0.5 * h_sub))
+        target.add_node(diel_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -0.5 * depth))
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+# ---------------------------------------------------------------------------
+# 5. FinFET (3D Fin + Conformal Gate Oxide + Metal Gate + Spacer)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FinFET:
+    """3D FinFET structure constructed via exact zero-overlap disjoint box decomposition."""
+
+    fin_width_nm: float = 8.0
+    fin_height_nm: float = 40.0
+    fin_length_nm: float = 120.0
+    gate_length_nm: float = 20.0
+    gate_oxide_thickness_nm: float = 2.0
+    gate_height_nm: float = 25.0
+    gate_width_x_nm: float = 80.0
+    spacer_thickness_nm: float = 6.0
+    fin_material: str | GeoMaterial = "Si"
+    gate_oxide_material: str | GeoMaterial = "HfO2"
+    gate_material: str | GeoMaterial = "TiN"
+    spacer_material: str | GeoMaterial = "Si3N4"
+    sti_material: str | GeoMaterial = "SiO2"
+    substrate_material: str | GeoMaterial = "Si"
+    sti_thickness_nm: float = 60.0
+    substrate_thickness_nm: float = 200.0
+    wafer_width_x_nm: float = 200.0
+    wafer_width_y_nm: float = 200.0
+    world_margin_nm: float = 200.0
+
+    def __post_init__(self) -> None:
+        dims = (
+            self.fin_width_nm,
+            self.fin_height_nm,
+            self.fin_length_nm,
+            self.gate_length_nm,
+            self.gate_oxide_thickness_nm,
+            self.gate_height_nm,
+            self.gate_width_x_nm,
+            self.spacer_thickness_nm,
+            self.sti_thickness_nm,
+            self.substrate_thickness_nm,
+            self.wafer_width_x_nm,
+            self.wafer_width_y_nm,
+            self.world_margin_nm,
+        )
+        if any(float(d) <= 0.0 for d in dims):
+            raise ValueError("All FinFET dimensions must be positive")
+        if self.gate_width_x_nm <= self.fin_width_nm + 2.0 * self.gate_oxide_thickness_nm:
+            raise ValueError("gate_width_x_nm must exceed fin_width_nm + 2*gate_oxide_thickness_nm")
+        if self.fin_length_nm <= self.gate_length_nm + 2.0 * self.spacer_thickness_nm:
+            raise ValueError("fin_length_nm must exceed gate_length_nm + 2*spacer_thickness_nm")
+        if self.wafer_width_x_nm < self.gate_width_x_nm or self.wafer_width_y_nm < self.fin_length_nm:
+            raise ValueError("Wafer footprint must enclose FinFET gate and fin")
+        for m in (
+            self.fin_material,
+            self.gate_oxide_material,
+            self.gate_material,
+            self.spacer_material,
+            self.sti_material,
+            self.substrate_material,
+        ):
+            _resolve_material(m)
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return -(self.sti_thickness_nm + self.substrate_thickness_nm)
+
+    def build(
+        self,
+        manager: GeoManager | None = None,
+        parent: GeoVolume | None = None,
+    ) -> GeoManager:
+        top_z = self.fin_height_nm + self.gate_oxide_thickness_nm + self.gate_height_nm
+        mgr, target, _ = _create_world_if_needed(
+            manager,
+            parent,
+            world_lx=self.wafer_width_x_nm + 2.0 * self.world_margin_nm,
+            world_ly=self.wafer_width_y_nm + 2.0 * self.world_margin_nm,
+            world_z_min=self.bottom_z_nm - self.world_margin_nm,
+            world_z_max=top_z + self.world_margin_nm,
+            manager_name="FinFET",
+        )
+
+        wf = self.fin_width_nm
+        hf = self.fin_height_nm
+        lf = self.fin_length_nm
+        lg = self.gate_length_nm
+        tox = self.gate_oxide_thickness_nm
+        hg = self.gate_height_nm
+        wg = self.gate_width_x_nm
+        tsp = self.spacer_thickness_nm
+        h_sti = self.sti_thickness_nm
+        h_sub = self.substrate_thickness_nm
+
+        sub_med = _make_medium(mgr, "Med_FinFET_Sub", self.substrate_material, charging_enabled=False)
+        sti_med = _make_medium(mgr, "Med_FinFET_STI", self.sti_material)
+        fin_med = _make_medium(mgr, "Med_FinFET_Fin", self.fin_material)
+        ox_med = _make_medium(mgr, "Med_FinFET_GateOx", self.gate_oxide_material)
+        gate_med = _make_medium(mgr, "Med_FinFET_Gate", self.gate_material)
+        sp_med = _make_medium(mgr, "Med_FinFET_Spacer", self.spacer_material)
+
+        def add_box(
+            name: str,
+            x0: float,
+            x1: float,
+            y0: float,
+            y1: float,
+            z0: float,
+            z1: float,
+            med: GeoMedium,
+        ) -> None:
+            vol = GeoVolume(
+                name,
+                Box(x1 - x0, y1 - y0, z1 - z0),
+                med,
+                metadata={"role": int(VolumeRole.SPECIMEN)},
+            )
+            target.add_node(
+                vol,
+                copy_id=0,
+                transform_4x4=translation_matrix(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)),
+            )
+
+        # 1. Substrate & STI
+        add_box(
+            "FinFET_Substrate",
+            -0.5 * self.wafer_width_x_nm,
+            0.5 * self.wafer_width_x_nm,
+            -0.5 * self.wafer_width_y_nm,
+            0.5 * self.wafer_width_y_nm,
+            -h_sti - h_sub,
+            -h_sti,
+            sub_med,
+        )
+        add_box(
+            "FinFET_STI",
+            -0.5 * self.wafer_width_x_nm,
+            0.5 * self.wafer_width_x_nm,
+            -0.5 * self.wafer_width_y_nm,
+            0.5 * self.wafer_width_y_nm,
+            -h_sti,
+            0.0,
+            sti_med,
+        )
+
+        # 2. Si Fin
+        add_box("FinFET_Fin", -0.5 * wf, 0.5 * wf, -0.5 * lf, 0.5 * lf, 0.0, hf, fin_med)
+
+        # 3. Conformal Gate Oxide (y in [-lg/2, +lg/2])
+        ox_z_top = hf + tox
+        add_box("FinFET_GateOx_Left", -0.5 * wf - tox, -0.5 * wf, -0.5 * lg, 0.5 * lg, 0.0, ox_z_top, ox_med)
+        add_box("FinFET_GateOx_Right", 0.5 * wf, 0.5 * wf + tox, -0.5 * lg, 0.5 * lg, 0.0, ox_z_top, ox_med)
+        add_box("FinFET_GateOx_Top", -0.5 * wf, 0.5 * wf, -0.5 * lg, 0.5 * lg, hf, ox_z_top, ox_med)
+
+        # 4. Metal Gate (y in [-lg/2, +lg/2])
+        gate_z_top = ox_z_top + hg
+        add_box("FinFET_Gate_Left", -0.5 * wg, -0.5 * wf - tox, -0.5 * lg, 0.5 * lg, 0.0, gate_z_top, gate_med)
+        add_box("FinFET_Gate_Right", 0.5 * wf + tox, 0.5 * wg, -0.5 * lg, 0.5 * lg, 0.0, gate_z_top, gate_med)
+        add_box("FinFET_Gate_Top", -0.5 * wf - tox, 0.5 * wf + tox, -0.5 * lg, 0.5 * lg, ox_z_top, gate_z_top, gate_med)
+
+        # 5. Spacers on +Y and -Y sides (avoiding Fin)
+        for tag, y0, y1 in (
+            ("Pos", 0.5 * lg, 0.5 * lg + tsp),
+            ("Neg", -0.5 * lg - tsp, -0.5 * lg),
+        ):
+            add_box(f"FinFET_Spacer_{tag}_Left", -0.5 * wg, -0.5 * wf, y0, y1, 0.0, gate_z_top, sp_med)
+            add_box(f"FinFET_Spacer_{tag}_Right", 0.5 * wf, 0.5 * wg, y0, y1, 0.0, gate_z_top, sp_med)
+            add_box(f"FinFET_Spacer_{tag}_Top", -0.5 * wf, 0.5 * wf, y0, y1, hf, gate_z_top, sp_med)
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+# ---------------------------------------------------------------------------
+# 6. MetalLine (Single Interconnect or Periodic Line/Space Grating)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MetalLine:
+    """Single metal interconnect line or periodic line/space grating on dielectric."""
+
+    width_nm: float = 50.0
+    height_nm: float = 60.0
+    length_nm: float = 400.0
+    line_material: str | GeoMaterial = "Cu"
+    dielectric_material: str | GeoMaterial = "SiO2"
+    substrate_material: str | GeoMaterial = "Si"
+    dielectric_thickness_nm: float = 100.0
+    substrate_thickness_nm: float = 300.0
+    wafer_width_x_nm: float = 400.0
+    n_lines: int = 1
+    pitch_nm: float = 100.0
+    grounded: bool = True
+    bias_voltage_V: float = 0.0
+    world_margin_nm: float = 300.0
+
+    def __post_init__(self) -> None:
+        if self.width_nm <= 0.0 or self.height_nm <= 0.0 or self.length_nm <= 0.0:
+            raise ValueError("MetalLine width_nm, height_nm, length_nm must be positive")
+        if self.n_lines < 1:
+            raise ValueError("MetalLine n_lines must be >= 1")
+        if self.n_lines > 1 and self.pitch_nm <= self.width_nm:
+            raise ValueError("MetalLine pitch_nm must exceed width_nm when n_lines > 1")
+        span_x = (self.n_lines - 1) * self.pitch_nm + self.width_nm
+        if span_x > self.wafer_width_x_nm:
+            raise ValueError(
+                f"MetalLine grating span ({span_x} nm) exceeds wafer_width_x_nm ({self.wafer_width_x_nm} nm)"
+            )
+        if self.dielectric_thickness_nm <= 0.0 or self.substrate_thickness_nm <= 0.0:
+            raise ValueError("dielectric_thickness_nm and substrate_thickness_nm must be positive")
+        if self.world_margin_nm <= 0.0:
+            raise ValueError("MetalLine world_margin_nm must be positive")
+        _resolve_material(self.line_material)
+        _resolve_material(self.dielectric_material)
+        _resolve_material(self.substrate_material)
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return -(self.dielectric_thickness_nm + self.substrate_thickness_nm)
+
+    def build(
+        self,
+        manager: GeoManager | None = None,
+        parent: GeoVolume | None = None,
+    ) -> GeoManager:
+        mgr, target, _ = _create_world_if_needed(
+            manager,
+            parent,
+            world_lx=self.wafer_width_x_nm + 2.0 * self.world_margin_nm,
+            world_ly=self.length_nm + 2.0 * self.world_margin_nm,
+            world_z_min=self.bottom_z_nm - self.world_margin_nm,
+            world_z_max=self.height_nm + self.world_margin_nm,
+            manager_name="MetalLine",
+        )
+        lx = self.wafer_width_x_nm
+        ly = self.length_nm
+        h_diel = self.dielectric_thickness_nm
+        h_sub = self.substrate_thickness_nm
+
+        sub_med = _make_medium(mgr, "Med_LineSub", self.substrate_material, charging_enabled=False)
+        diel_med = _make_medium(mgr, "Med_LineDiel", self.dielectric_material)
+        line_med = _make_medium(
+            mgr,
+            "Med_MetalLine",
+            self.line_material,
+            is_floating_conductor=not self.grounded,
+            bias_voltage_V=float(self.bias_voltage_V) if self.grounded else 0.0,
+            charging_enabled=not self.grounded,
+        )
+
+        sub_vol = GeoVolume("MetalLine_Substrate", Box(lx, ly, h_sub), sub_med, {"role": int(VolumeRole.SPECIMEN)})
+        diel_vol = GeoVolume("MetalLine_Dielectric", Box(lx, ly, h_diel), diel_med, {"role": int(VolumeRole.SPECIMEN)})
+        target.add_node(sub_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -h_diel - 0.5 * h_sub))
+        target.add_node(diel_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -0.5 * h_diel))
+
+        line_vol = GeoVolume(
+            "MetalLine_Bar",
+            Box(self.width_nm, ly, self.height_nm),
+            line_med,
+            {"role": int(VolumeRole.SPECIMEN)},
+        )
+        x_start = -0.5 * (self.n_lines - 1) * self.pitch_nm
+        for i in range(self.n_lines):
+            cx = x_start + i * self.pitch_nm
+            target.add_node(
+                line_vol,
+                copy_id=i,
+                transform_4x4=translation_matrix(cx, 0.0, 0.5 * self.height_nm),
+            )
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+# ---------------------------------------------------------------------------
+# 7. DefectParticle (Spherical or Irregular Nanoparticle on Wafer)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DefectParticle:
+    """Spherical or irregular nanoparticle defect resting on ``z = 0`` with zero penetration."""
+
+    diameter_nm: float = 30.0
+    particle_material: str | GeoMaterial = "Au"
+    substrate_material: str | GeoMaterial = "Si"
+    dielectric_material: str | GeoMaterial | None = None
+    dielectric_thickness_nm: float = 0.0
+    center_xy_nm: tuple[float, float] = (0.0, 0.0)
+    shape_kind: str = "sphere"
+    seed: int = 42
+    wafer_width_nm: float = 300.0
+    substrate_thickness_nm: float = 200.0
+    world_margin_nm: float = 200.0
+
+    def __post_init__(self) -> None:
+        if self.diameter_nm <= 0.0:
+            raise ValueError("DefectParticle diameter_nm must be positive")
+        if self.shape_kind not in ("sphere", "irregular"):
+            raise ValueError(f"shape_kind must be 'sphere' or 'irregular', got {self.shape_kind!r}")
+        if self.wafer_width_nm <= self.diameter_nm:
+            raise ValueError("wafer_width_nm must exceed diameter_nm")
+        if self.substrate_thickness_nm <= 0.0 or self.dielectric_thickness_nm < 0.0:
+            raise ValueError("Invalid substrate/dielectric thickness")
+        if self.world_margin_nm <= 0.0:
+            raise ValueError("DefectParticle world_margin_nm must be positive")
+        cx, cy = self.center_xy_nm
+        r = 0.5 * self.diameter_nm
+        if abs(cx) + r > 0.5 * self.wafer_width_nm or abs(cy) + r > 0.5 * self.wafer_width_nm:
+            raise ValueError("DefectParticle center_xy_nm places particle outside wafer footprint")
+        _resolve_material(self.particle_material)
+        _resolve_material(self.substrate_material)
+        if self.dielectric_thickness_nm > 0.0 and self.dielectric_material is not None:
+            _resolve_material(self.dielectric_material)
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return -(self.dielectric_thickness_nm + self.substrate_thickness_nm)
+
+    def build(
+        self,
+        manager: GeoManager | None = None,
+        parent: GeoVolume | None = None,
+    ) -> GeoManager:
+        r = 0.5 * self.diameter_nm
+        mgr, target, _ = _create_world_if_needed(
+            manager,
+            parent,
+            world_lx=self.wafer_width_nm + 2.0 * self.world_margin_nm,
+            world_ly=self.wafer_width_nm + 2.0 * self.world_margin_nm,
+            world_z_min=self.bottom_z_nm - self.world_margin_nm,
+            world_z_max=2.0 * self.diameter_nm + self.world_margin_nm,
+            manager_name="DefectParticle",
+        )
+        w = self.wafer_width_nm
+        h_diel = self.dielectric_thickness_nm
+        h_sub = self.substrate_thickness_nm
+
+        sub_med = _make_medium(mgr, "Med_DefectSub", self.substrate_material, charging_enabled=False)
+        sub_vol = GeoVolume("Defect_Substrate", Box(w, w, h_sub), sub_med, {"role": int(VolumeRole.SPECIMEN)})
+        target.add_node(sub_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -h_diel - 0.5 * h_sub))
+
+        if h_diel > 0.0 and self.dielectric_material is not None:
+            diel_med = _make_medium(mgr, "Med_DefectDiel", self.dielectric_material)
+            diel_vol = GeoVolume("Defect_Dielectric", Box(w, w, h_diel), diel_med, {"role": int(VolumeRole.SPECIMEN)})
+            target.add_node(diel_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, -0.5 * h_diel))
+
+        part_med = _make_medium(mgr, "Med_DefectParticle", self.particle_material)
+        cx, cy = self.center_xy_nm
+        if self.shape_kind == "sphere":
+            part_vol = GeoVolume(
+                "Defect_Particle",
+                Sphere(r_max=r),
+                part_med,
+                {"role": int(VolumeRole.SPECIMEN), "shape_kind": "sphere"},
+            )
+            target.add_node(part_vol, copy_id=0, transform_4x4=translation_matrix(cx, cy, r))
+        else:
+            ico = trimesh.creation.icosphere(subdivisions=2, radius=r)
+            verts = np.asarray(ico.vertices, dtype=np.float64).copy()
+            faces = np.asarray(ico.faces, dtype=np.int64).copy()
+            rng = np.random.default_rng(self.seed)
+            # Smooth deterministic radial harmonic perturbation (keeps mesh watertight & star-shaped)
+            norms = np.linalg.norm(verts, axis=1, keepdims=True)
+            unit = verts / np.maximum(norms, 1.0e-15)
+            dirs = rng.normal(size=(6, 3))
+            dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+            amps = rng.uniform(0.04, 0.12, size=6)
+            scale = np.ones(len(verts), dtype=np.float64)
+            for k in range(6):
+                proj = unit @ dirs[k]
+                scale += amps[k] * np.cos(2.0 * proj)
+            verts = verts * scale[:, None]
+            z_min = float(np.min(verts[:, 2]))
+            verts[:, 2] -= z_min  # Lowest vertex rests at z = 0.0 with zero wafer penetration
+            mesh_shape = TessellatedMesh(verts, faces, validate=True)
+            part_vol = GeoVolume(
+                "Defect_Particle",
+                mesh_shape,
+                part_med,
+                {"role": int(VolumeRole.SPECIMEN), "shape_kind": "irregular"},
+            )
+            target.add_node(part_vol, copy_id=0, transform_4x4=translation_matrix(cx, cy, 0.0))
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+# ---------------------------------------------------------------------------
+# 8. ChamberBuilder (Physical SEM/EBI Chamber, Pole Piece & 3D Sensitive Detectors)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChamberBuilder:
+    """Physical 3D SEM/EBI chamber with Al walls/stage, W pole piece, and ETD/In-Lens/BSE detectors."""
+
+    working_distance_nm: float = 5.0e6
+    chamber_radius_nm: float = 1.5e7
+    wall_thickness_nm: float = 1.0e6
+    chamber_bottom_z_nm: float = -3.0e6
+    chamber_top_z_nm: float = 1.0e7
+    stage_radius_nm: float = 5.0e6
+    stage_thickness_nm: float = 1.0e6
+    wafer_bottom_z_nm: float = -1000.0
+    pole_piece_inner_radius_nm: float = 1.0e6
+    pole_piece_outer_radius_nm: float = 4.0e6
+    pole_piece_height_nm: float = 2.0e6
+    wall_material: str | GeoMaterial = "Al"
+    stage_material: str | GeoMaterial = "Al"
+    pole_piece_material: str | GeoMaterial = "W"
+    etd_housing_material: str | GeoMaterial = "Al"
+    etd_scint_material: str | GeoMaterial = "Au"
+    inlens_material: str | GeoMaterial = "Si"
+    bse_material: str | GeoMaterial = "Si"
+    bse_n_quadrants: int = 4
+    bse_n_rings: int = 1
+    etd_grid_bias_V: float = 300.0
+    inlens_bias_V: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.working_distance_nm <= 0.0 or self.chamber_radius_nm <= 0.0 or self.wall_thickness_nm <= 0.0:
+            raise ValueError("Chamber dimensions must be positive")
+        if self.pole_piece_inner_radius_nm <= 0.0 or self.pole_piece_outer_radius_nm <= self.pole_piece_inner_radius_nm:
+            raise ValueError("Pole piece requires 0 < inner_radius < outer_radius")
+        if self.pole_piece_outer_radius_nm >= self.chamber_radius_nm:
+            raise ValueError("Pole piece outer radius must be smaller than chamber_radius_nm")
+        if self.stage_radius_nm >= self.chamber_radius_nm:
+            raise ValueError("Stage radius must be smaller than chamber_radius_nm")
+        if self.chamber_bottom_z_nm >= self.wafer_bottom_z_nm - self.stage_thickness_nm:
+            raise ValueError("chamber_bottom_z_nm must lie below the specimen stage")
+        if self.bse_n_quadrants < 1 or self.bse_n_rings < 1:
+            raise ValueError("BSE detector requires bse_n_quadrants >= 1 and bse_n_rings >= 1")
+        min_top_z = self.working_distance_nm + self.pole_piece_height_nm + 0.35 * self.working_distance_nm
+        if self.chamber_top_z_nm <= min_top_z:
+            raise ValueError(f"chamber_top_z_nm ({self.chamber_top_z_nm}) must exceed {min_top_z}")
+        for m in (
+            self.wall_material,
+            self.stage_material,
+            self.pole_piece_material,
+            self.etd_housing_material,
+            self.etd_scint_material,
+            self.inlens_material,
+            self.bse_material,
+        ):
+            _resolve_material(m)
+
+    def build(
+        self,
+        specimen: WaferStack | Trench | Via | ContactHole | FinFET | MetalLine | DefectParticle | None = None,
+    ) -> GeoManager:
+        wafer_bot_z = self.wafer_bottom_z_nm
+        if specimen is not None:
+            wafer_bot_z = float(specimen.bottom_z_nm)
+            if self.chamber_bottom_z_nm >= wafer_bot_z - self.stage_thickness_nm:
+                raise ValueError("Specimen bottom extends into chamber bottom plate")
+
+        r_ch = self.chamber_radius_nm
+        tw = self.wall_thickness_nm
+        z_bot = self.chamber_bottom_z_nm
+        z_top = self.chamber_top_z_nm
+        wd = self.working_distance_nm
+        r_pp_in = self.pole_piece_inner_radius_nm
+        r_pp_out = self.pole_piece_outer_radius_nm
+        h_pp = self.pole_piece_height_nm
+
+        world_half_xy = r_ch + tw + 0.1 * r_ch
+        world_half_z = max(abs(z_bot - tw), abs(z_top + tw)) + 0.1 * r_ch
+
+        mgr = GeoManager(name="SEMChamber")
+        vac_med = _ensure_vacuum_medium(mgr)
+        world = GeoVolume(
+            name="World",
+            shape=Box(2.0 * world_half_xy, 2.0 * world_half_xy, 2.0 * world_half_z),
+            medium=vac_med,
+            metadata={"role": int(VolumeRole.VACUUM)},
+        )
+        mgr.set_top_volume(world)
+
+        wall_med = _make_medium(mgr, "Med_ChamberWall", self.wall_material, charging_enabled=False)
+        stage_med = _make_medium(mgr, "Med_Stage", self.stage_material, charging_enabled=False)
+        pp_med = _make_medium(mgr, "Med_PolePiece", self.pole_piece_material, charging_enabled=False)
+        etd_house_med = _make_medium(mgr, "Med_ETD_Housing", self.etd_housing_material, charging_enabled=False)
+        etd_scint_med = _make_medium(
+            mgr,
+            "Med_ETD_Scintillator",
+            self.etd_scint_material,
+            is_sensitive_detector=True,
+            detector_id=0,
+            bias_voltage_V=float(self.etd_grid_bias_V),
+            charging_enabled=False,
+        )
+        inlens_med = _make_medium(
+            mgr,
+            "Med_InLens_Detector",
+            self.inlens_material,
+            is_sensitive_detector=True,
+            detector_id=1,
+            bias_voltage_V=float(self.inlens_bias_V),
+            charging_enabled=False,
+        )
+        bse_med = _make_medium(
+            mgr,
+            "Med_BSE_Detector",
+            self.bse_material,
+            is_sensitive_detector=True,
+            detector_id=2,
+            charging_enabled=False,
+        )
+
+        # 1. Chamber Cylinder Wall
+        ch_h = z_top - z_bot
+        ch_wall = GeoVolume(
+            "Chamber_Wall",
+            Tube(r_max=r_ch + tw, r_min=r_ch, dz=ch_h),
+            wall_med,
+            metadata={"role": int(VolumeRole.CHAMBER_WALL)},
+        )
+        world.add_node(ch_wall, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, 0.5 * (z_bot + z_top)))
+
+        # 2. Chamber Bottom Plate
+        ch_bot = GeoVolume(
+            "Chamber_BottomPlate",
+            Tube(r_max=r_ch + tw, r_min=0.0, dz=tw),
+            wall_med,
+            metadata={"role": int(VolumeRole.CHAMBER_WALL)},
+        )
+        world.add_node(ch_bot, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, z_bot - 0.5 * tw))
+
+        # 3. Chamber Top Plate (with beam bore)
+        ch_top = GeoVolume(
+            "Chamber_TopPlate",
+            Tube(r_max=r_ch + tw, r_min=r_pp_in, dz=tw),
+            wall_med,
+            metadata={"role": int(VolumeRole.CHAMBER_WALL)},
+        )
+        world.add_node(ch_top, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, z_top + 0.5 * tw))
+
+        # 4. Specimen Stage
+        stage_vol = GeoVolume(
+            "Specimen_Stage",
+            Tube(r_max=self.stage_radius_nm, r_min=0.0, dz=self.stage_thickness_nm),
+            stage_med,
+            metadata={"role": int(VolumeRole.STAGE)},
+        )
+        world.add_node(
+            stage_vol,
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, wafer_bot_z - 0.5 * self.stage_thickness_nm),
+        )
+
+        # 5. Objective Pole Piece (high-Z W -> physical SE3 source)
+        pp_vol = GeoVolume(
+            "Objective_PolePiece",
+            Tube(r_max=r_pp_out, r_min=r_pp_in, dz=h_pp),
+            pp_med,
+            metadata={"role": int(VolumeRole.POLE_PIECE)},
+        )
+        world.add_node(pp_vol, copy_id=0, transform_4x4=translation_matrix(0.0, 0.0, wd + 0.5 * h_pp))
+
+        # 6. Everhart-Thornley Detector (ETD, detector_id=0, off-axis tilted toward origin)
+        etd_x = 0.65 * r_ch
+        etd_z = 0.5 * wd
+        etd_r = min(0.10 * r_ch, 0.22 * wd)
+        etd_len = 0.8 * etd_r
+        etd_scint_t = 0.2 * etd_r
+        # Tilt local +Z away from origin (so local -Z faces origin)
+        tilt_deg = math.degrees(math.atan2(etd_x, etd_z))
+        etd_rot = rotation_y_matrix(tilt_deg)
+        etd_tf = translation_matrix(etd_x, 0.0, etd_z) @ etd_rot
+
+        etd_house = GeoVolume(
+            "ETD_Housing",
+            Tube(r_max=etd_r, r_min=0.76 * etd_r, dz=etd_len),
+            etd_house_med,
+            metadata={"role": int(VolumeRole.DETECTOR_HOUSING)},
+        )
+        world.add_node(etd_house, copy_id=0, transform_4x4=etd_tf)
+
+        etd_scint = GeoVolume(
+            "ETD_Scintillator",
+            Tube(r_max=0.72 * etd_r, r_min=0.0, dz=etd_scint_t),
+            etd_scint_med,
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 0, "segment_id": 0},
+        )
+        scint_local_offset = translation_matrix(0.0, 0.0, 0.5 * (etd_len - etd_scint_t))
+        world.add_node(
+            etd_scint,
+            copy_id=0,
+            transform_4x4=etd_tf @ scint_local_offset,
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 0, "segment_id": 0},
+        )
+
+        # 7. In-Lens / TTL SE Detector (detector_id=1, inside bore above pole piece)
+        il_gap = 0.05 * wd
+        il_h = min(0.15 * wd, 0.4 * (z_top - (wd + h_pp + il_gap)))
+        inlens_vol = GeoVolume(
+            "InLens_Detector",
+            Tube(r_max=0.85 * r_pp_in, r_min=0.35 * r_pp_in, dz=il_h),
+            inlens_med,
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 1, "segment_id": 0},
+        )
+        world.add_node(
+            inlens_vol,
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, wd + h_pp + il_gap + 0.5 * il_h),
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 1, "segment_id": 0},
+        )
+
+        # 8. Segmented Annular Solid-State BSE Detector (detector_id=2, below pole piece)
+        bse_gap = 0.04 * wd
+        bse_t = 0.05 * wd
+        bse_z = wd - bse_gap - 0.5 * bse_t
+        r_bse_in = r_pp_in
+        r_bse_out = 0.90 * r_pp_out
+        dr_ring = (r_bse_out - r_bse_in) / self.bse_n_rings
+        dphi_quad = 360.0 / self.bse_n_quadrants
+
+        for ring_idx in range(self.bse_n_rings):
+            r0 = r_bse_in + ring_idx * dr_ring
+            r1 = r0 + dr_ring
+            for quad_idx in range(self.bse_n_quadrants):
+                seg_id = ring_idx * self.bse_n_quadrants + quad_idx
+                p0 = quad_idx * dphi_quad
+                p1 = p0 + dphi_quad
+                seg_vol = GeoVolume(
+                    f"BSE_Seg_R{ring_idx}_Q{quad_idx}",
+                    Tube(r_max=r1, r_min=r0, dz=bse_t, phi_min_deg=p0, phi_max_deg=p1),
+                    bse_med,
+                    metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 2, "segment_id": seg_id},
+                )
+                world.add_node(
+                    seg_vol,
+                    copy_id=seg_id,
+                    transform_4x4=translation_matrix(0.0, 0.0, bse_z),
+                    metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 2, "segment_id": seg_id},
+                )
+
+        # Optional specimen attachment
+        if specimen is not None:
+            specimen.build(manager=mgr, parent=world)
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+__all__ = [
+    "ChamberBuilder",
+    "ContactHole",
+    "DefectParticle",
+    "FinFET",
+    "MetalLine",
+    "Trench",
+    "Via",
+    "VolumeRole",
+    "WaferStack",
+]

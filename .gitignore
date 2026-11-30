@@ -1,0 +1,65 @@
+# === Agent & Teamwork State (NEVER commit) ===
+.agents/
+
+# === Secrets, Tokens & Credentials (NON-NEGOTIABLE) ===
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*token*
+*secret*
+*cookie*
+*credential*
+.netrc
+.git-credentials
+client_secret*.json
+service_account*.json
+# Allow the repository's own secret-scanner script & tests
+!scripts/check_secrets.py
+!tests/**/test_*secret*.py
+
+# === Python Virtualenvs, Caches & Build Artifacts ===
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# === Large Simulation Outputs & Raw Data ===
+*.root
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.parquet
+*.vtp
+*.vtu
+*.vti
+*.stl
+*.glb
+outputs/
+data/raw/
+# Allow tiny golden test fixtures if explicitly added later
+!tests/fixtures/**
+
+# === OS & Editor Artifacts ===
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
