@@ -422,6 +422,31 @@ def surface_barrier_transmission(e_perp_eV: float, delta_u_eV: float) -> float:
     return (4.0 * k1 * k2) / (denom * denom)
 
 
+@njit
+def quantum_barrier_transmission(
+    energy_eV: float,
+    cos_theta: float,
+    barrier_eV: float,
+) -> float:
+    """Quantum mechanical step-barrier transmission probability ``T(E, cos_theta, U_0)``.
+
+    Computes the surface-normal kinetic energy ``E_perp = E * cos^2(theta)`` for
+    outward incidence (``cos_theta > 0``) and delegates to
+    :func:`surface_barrier_transmission`.
+    """
+    if (
+        math.isnan(energy_eV)
+        or math.isnan(cos_theta)
+        or math.isnan(barrier_eV)
+        or energy_eV <= 0.0
+        or cos_theta <= 0.0
+    ):
+        return 0.0
+    c = cos_theta if cos_theta <= 1.0 else 1.0
+    e_perp = energy_eV * c * c
+    return surface_barrier_transmission(e_perp, barrier_eV)
+
+
 # ---------------------------------------------------------------------------
 # Shared Deterministic uint64 RNG (SplitMix64 + xorshift64*)
 # ---------------------------------------------------------------------------

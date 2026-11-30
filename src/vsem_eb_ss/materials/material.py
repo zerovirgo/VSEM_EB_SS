@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -182,9 +182,26 @@ class GeoMaterial:
     # Inner-shell ionization & Auger/X-ray relaxation
     inner_shells: tuple[InnerShell, ...] = ()
 
-    def __post_init__(self) -> None:
+    # ROOT TGeoMaterial compatibility aliases (InitVar keeps dataclass fields & to_dict unchanged)
+    Z: InitVar[float | None] = None
+    A: InitVar[float | None] = None
+
+    def __post_init__(self, Z: float | None = None, A: float | None = None) -> None:
+        if Z is not None:
+            self.Z_eff = float(Z)
+        if A is not None:
+            self.A_eff = float(A)
         self.category = _coerce_category(self.category)
         self.formula = self.formula or self.name
+
+        if not math.isfinite(self.density_g_cm3):
+            raise ValueError(
+                f"density_g_cm3 must be finite for {self.name}, got {self.density_g_cm3}"
+            )
+        if not math.isfinite(self.Z_eff) or self.Z_eff < 0.0:
+            raise ValueError(f"Z_eff must be finite and >= 0 for {self.name}, got {self.Z_eff}")
+        if not math.isfinite(self.A_eff):
+            raise ValueError(f"A_eff must be finite for {self.name}, got {self.A_eff}")
 
         if self.category == MaterialCategory.VACUUM:
             if self.density_g_cm3 < 0.0:
@@ -465,9 +482,13 @@ class GeoMaterial:
         cat_val = raw.pop("category", raw.pop("material_class", "insulator"))
         category = _coerce_category(cat_val)
 
-        # Support "bandgap_eV" alias
+        # Support "bandgap_eV" and ROOT "Z"/"A" aliases
         if "bandgap_eV" in raw and "band_gap_eV" not in raw:
             raw["band_gap_eV"] = raw.pop("bandgap_eV")
+        if "Z" in raw and "Z_eff" not in raw:
+            raw["Z_eff"] = raw.pop("Z")
+        if "A" in raw and "A_eff" not in raw:
+            raw["A_eff"] = raw.pop("A")
 
         raw_components = raw.pop("components", ())
         components_list: list[tuple[GeoElement, float]] = []

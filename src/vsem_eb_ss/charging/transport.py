@@ -40,17 +40,25 @@ def compute_dose_rate_Gy_s(
 
     ``D_dot = (E_dep [eV] * e [J/eV]) / (rho [g/cm^3] * 1e3 [kg/m^3] * V [nm^3] * 1e-27 [m^3/nm^3] * dt [ns] * 1e-9 [s/ns])``
     """
-    if dt_ns <= 0.0:
-        raise ValueError(f"dt_ns must be > 0, got {dt_ns}")
+    dt_val = float(dt_ns)
+    if not math.isfinite(dt_val) or dt_val <= 0.0:
+        raise ValueError(f"dt_ns must be finite and > 0, got {dt_ns}")
     is_scalar = (
         np.ndim(energy_dep_eV) == 0
         and np.ndim(density_g_cm3) == 0
         and np.ndim(volume_nm3) == 0
     )
-    e_dep = np.maximum(np.asarray(energy_dep_eV, dtype=np.float64), 0.0)
+    e_dep_raw = np.asarray(energy_dep_eV, dtype=np.float64)
     rho = np.asarray(density_g_cm3, dtype=np.float64)
     vol = np.asarray(volume_nm3, dtype=np.float64)
-    denom = rho * vol * float(dt_ns)
+    if not (
+        np.all(np.isfinite(e_dep_raw))
+        and np.all(np.isfinite(rho))
+        and np.all(np.isfinite(vol))
+    ):
+        raise ValueError("energy_dep_eV, density_g_cm3, and volume_nm3 must be finite")
+    e_dep = np.maximum(e_dep_raw, 0.0)
+    denom = rho * vol * dt_val
     out = np.zeros_like(e_dep + denom, dtype=np.float64)
     valid = denom > 0.0
     # E_J / (m_kg * dt_s) = (e_dep * E_CHARGE_C) / (rho * vol * 1e-24 * dt_ns * 1e-9)
@@ -87,15 +95,22 @@ def poole_frenkel_factor(
     max_exponent: float = 40.0,
 ) -> float | np.ndarray:
     """Poole-Frenkel field-enhanced conductivity factor ``exp(beta_PF * sqrt(|E|) / (k_B * T))``."""
-    if temperature_K <= 0.0:
-        raise ValueError(f"temperature_K must be > 0, got {temperature_K}")
+    t_val = float(temperature_K)
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+    max_exp_val = float(max_exponent)
+    if not math.isfinite(max_exp_val) or max_exp_val < 0.0:
+        raise ValueError(f"max_exponent must be finite and >= 0, got {max_exponent}")
     is_scalar = np.ndim(e_field_V_nm) == 0 and np.ndim(eps_r_inf) == 0
-    e_mag = np.abs(np.asarray(e_field_V_nm, dtype=np.float64))
+    e_arr = np.asarray(e_field_V_nm, dtype=np.float64)
+    if not np.all(np.isfinite(e_arr)):
+        raise ValueError("e_field_V_nm must be finite")
+    e_mag = np.abs(e_arr)
     eps_inf = np.asarray(eps_r_inf, dtype=np.float64)
-    if np.any(eps_inf <= 0.0):
-        raise ValueError("eps_r_inf must be > 0")
+    if not np.all(np.isfinite(eps_inf)) or np.any(eps_inf <= 0.0):
+        raise ValueError("eps_r_inf must be finite and > 0")
     beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / np.sqrt(eps_inf)
-    exponent = np.clip((beta_pf * np.sqrt(e_mag)) / (K_B_EV_K * float(temperature_K)), 0.0, max_exponent)
+    exponent = np.clip((beta_pf * np.sqrt(e_mag)) / (K_B_EV_K * t_val), 0.0, max_exp_val)
     out = np.exp(exponent)
     if is_scalar:
         return float(out)
@@ -108,13 +123,20 @@ def fowler_nordheim_current_A_m2(
     effective_mass_ratio: float = 0.5,
 ) -> float | np.ndarray:
     """Fowler-Nordheim quantum tunneling current density ``J_FN = A E^2 exp(-B / E)`` in A/m^2."""
-    if barrier_eV <= 0.0:
-        raise ValueError(f"barrier_eV must be > 0, got {barrier_eV}")
-    if effective_mass_ratio <= 0.0:
-        raise ValueError(f"effective_mass_ratio must be > 0, got {effective_mass_ratio}")
+    b_val = float(barrier_eV)
+    m_val = float(effective_mass_ratio)
+    if not math.isfinite(b_val) or b_val <= 0.0:
+        raise ValueError(f"barrier_eV must be finite and > 0, got {barrier_eV}")
+    if not math.isfinite(m_val) or m_val <= 0.0:
+        raise ValueError(
+            f"effective_mass_ratio must be finite and > 0, got {effective_mass_ratio}"
+        )
 
     is_scalar = np.ndim(e_field_V_nm) == 0
-    e_si = np.abs(np.asarray(e_field_V_nm, dtype=np.float64)) * V_PER_NM_TO_V_M
+    e_arr = np.asarray(e_field_V_nm, dtype=np.float64)
+    if not np.all(np.isfinite(e_arr)):
+        raise ValueError("e_field_V_nm must be finite")
+    e_si = np.abs(e_arr) * V_PER_NM_TO_V_M
 
     phi_j = float(barrier_eV) * E_CHARGE_C
     m_star = float(effective_mass_ratio) * M_E_KG
@@ -149,8 +171,9 @@ def srh_trap_detrap_step(
     Preserves ``0 <= n_trapped <= trap_density_nm3`` and exact carrier conservation
     ``n_free_new + n_trapped_new == n_free + n_trapped``.
     """
-    if dt_ns < 0.0:
-        raise ValueError(f"dt_ns must be >= 0, got {dt_ns}")
+    dt_val = float(dt_ns)
+    if not math.isfinite(dt_val) or dt_val < 0.0:
+        raise ValueError(f"dt_ns must be finite and >= 0, got {dt_ns}")
     is_scalar = (
         np.ndim(n_free) == 0
         and np.ndim(n_trapped) == 0
@@ -159,17 +182,31 @@ def srh_trap_detrap_step(
         and np.ndim(detrapping_rate_ns_inv) == 0
     )
 
-    nf = np.maximum(np.asarray(n_free, dtype=np.float64), 0.0)
-    nt = np.maximum(np.asarray(n_trapped, dtype=np.float64), 0.0)
-    n_cap = np.maximum(np.asarray(trap_density_nm3, dtype=np.float64), 0.0)
-    c_n = np.maximum(np.asarray(capture_rate_nm3_ns, dtype=np.float64), 0.0)
-    e_n = np.maximum(np.asarray(detrapping_rate_ns_inv, dtype=np.float64), 0.0)
+    nf_raw = np.asarray(n_free, dtype=np.float64)
+    nt_raw = np.asarray(n_trapped, dtype=np.float64)
+    n_cap_raw = np.asarray(trap_density_nm3, dtype=np.float64)
+    c_n_raw = np.asarray(capture_rate_nm3_ns, dtype=np.float64)
+    e_n_raw = np.asarray(detrapping_rate_ns_inv, dtype=np.float64)
+    if not (
+        np.all(np.isfinite(nf_raw))
+        and np.all(np.isfinite(nt_raw))
+        and np.all(np.isfinite(n_cap_raw))
+        and np.all(np.isfinite(c_n_raw))
+        and np.all(np.isfinite(e_n_raw))
+    ):
+        raise ValueError("SRH carrier densities and rates must be finite")
+
+    nf = np.maximum(nf_raw, 0.0)
+    nt = np.maximum(nt_raw, 0.0)
+    n_cap = np.maximum(n_cap_raw, 0.0)
+    c_n = np.maximum(c_n_raw, 0.0)
+    e_n = np.maximum(e_n_raw, 0.0)
 
     n_tot = nf + nt
     # Broadcast all arrays to common shape
     nf, nt, n_cap, c_n, e_n, n_tot = np.broadcast_arrays(nf, nt, n_cap, c_n, e_n, n_tot)
 
-    if dt_ns == 0.0:
+    if dt_val == 0.0:
         if is_scalar:
             return float(nf), float(nt)
         return nf.copy(), nt.copy()
@@ -184,7 +221,7 @@ def srh_trap_detrap_step(
     if np.any(active):
         ks = k_sum[active]
         nt_eq = (k_c[active] / ks) * n_tot[active]
-        decay = np.exp(-np.minimum(ks * float(dt_ns), 700.0))
+        decay = np.exp(-np.minimum(ks * dt_val, 700.0))
         nt_upd = nt_eq + (nt[active] - nt_eq) * decay
         nt_new[active] = np.clip(nt_upd, 0.0, np.minimum(n_cap[active], n_tot[active]))
 
@@ -210,7 +247,27 @@ class ChargeTransportModel:
         fn_barrier_eV: float = 3.1,
         *,
         material: GeoMaterial | None = None,
+        trap_depth_eV: float | None = None,
+        breakdown_field_V_nm: float | None = None,
     ) -> None:
+        if trap_depth_eV is not None:
+            td = float(trap_depth_eV)
+            if not math.isfinite(td) or td < 0.0:
+                raise ValueError(f"trap_depth_eV must be finite and >= 0, got {trap_depth_eV}")
+            self.trap_depth_eV: float | None = td
+        else:
+            self.trap_depth_eV = None
+
+        if breakdown_field_V_nm is not None:
+            bd = float(breakdown_field_V_nm)
+            if not math.isfinite(bd) or bd < 0.0:
+                raise ValueError(
+                    f"breakdown_field_V_nm must be finite and >= 0, got {breakdown_field_V_nm}"
+                )
+            self._breakdown_field_override_V_nm: float | None = bd
+        else:
+            self._breakdown_field_override_V_nm = None
+
         self.material: GeoMaterial | None = material
         if grid is None:
             if material is None:
@@ -271,12 +328,24 @@ class ChargeTransportModel:
             if mat.category == MaterialCategory.INSULATOR and mat.polaron_C_nm_inv > 0.0:
                 self._polaron_trap_frac[mask] = min(0.5, 1.0 - math.exp(-mat.polaron_C_nm_inv * 0.5))
 
+        if (
+            self._breakdown_field_override_V_nm is not None
+            and self._breakdown_field_override_V_nm > 0.0
+        ):
+            self._breakdown_field_V_nm[...] = self._breakdown_field_override_V_nm
+
     def srh_detrapping_rate_s(
         self,
         temperature_K: float = 300.0,
         e_field_V_nm: float = 0.0,
     ) -> float:
         """Return Poole-Frenkel-assisted Arrhenius SRH detrapping rate in s^-1."""
+        t_val = float(temperature_K)
+        if not math.isfinite(t_val) or t_val <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+        e_val = float(e_field_V_nm)
+        if not math.isfinite(e_val):
+            raise ValueError(f"e_field_V_nm must be finite, got {e_field_V_nm}")
         mat = self.material
         if mat is None:
             for m in self.material_map.values():
@@ -285,9 +354,22 @@ class ChargeTransportModel:
                     break
         if mat is None:
             return 0.0
+        if self.trap_depth_eV is not None:
+            if mat.attempt_freq_ns_inv <= 0.0:
+                return 0.0
+            e_trap = self.trap_depth_eV
+            if mat.eps_r_inf > 0.0:
+                beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(mat.eps_r_inf)
+                e_eff = max(0.0, e_trap - beta_pf * math.sqrt(max(abs(e_val), 0.0)))
+            else:
+                e_eff = max(0.0, e_trap)
+            x = e_eff / (K_B_EV_K * t_val)
+            if x > 700.0:
+                return 0.0
+            return 1.0e9 * mat.attempt_freq_ns_inv * math.exp(-x)
         return 1.0e9 * mat.arrhenius_detrapping_rate_ns_inv(
-            temperature_K=float(temperature_K),
-            e_field_V_nm=float(e_field_V_nm),
+            temperature_K=t_val,
+            e_field_V_nm=e_val,
         )
 
     def net_charge_density_e_nm3(self) -> np.ndarray:
@@ -394,6 +476,12 @@ class ChargeTransportModel:
         temperature_K: float = 300.0,
     ) -> np.ndarray:
         """Vectorized Poole-Frenkel assisted Arrhenius detrapping rate (ns^-1) across the 3D grid."""
+        t_val = float(temperature_K)
+        if not math.isfinite(t_val) or t_val <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+        e_mag_arr = np.asarray(e_field_mag_V_nm, dtype=np.float64)
+        if not np.all(np.isfinite(e_mag_arr)):
+            raise ValueError("e_field_mag_V_nm must be finite")
         rates = np.zeros(self.grid.shape, dtype=np.float64)
         for mid in self._unique_mids:
             mat = self.material_map.get(mid)
@@ -402,13 +490,14 @@ class ChargeTransportModel:
             if mat.attempt_freq_ns_inv <= 0.0:
                 continue
             mask = self.material_id_grid == mid
-            e_sub = e_field_mag_V_nm[mask]
+            e_sub = e_mag_arr[mask]
+            e_trap = self.trap_depth_eV if self.trap_depth_eV is not None else mat.trap_energy_eV
             if mat.eps_r_inf > 0.0:
                 beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(mat.eps_r_inf)
-                e_eff = np.maximum(0.0, mat.trap_energy_eV - beta_pf * np.sqrt(e_sub))
+                e_eff = np.maximum(0.0, e_trap - beta_pf * np.sqrt(e_sub))
             else:
-                e_eff = np.full_like(e_sub, max(0.0, mat.trap_energy_eV))
-            x = e_eff / (K_B_EV_K * temperature_K)
+                e_eff = np.full_like(e_sub, max(0.0, e_trap))
+            x = e_eff / (K_B_EV_K * t_val)
             rates[mask] = np.where(x < 700.0, mat.attempt_freq_ns_inv * np.exp(-np.minimum(x, 700.0)), 0.0)
         return rates
 
@@ -420,8 +509,14 @@ class ChargeTransportModel:
         floating_charges_e: Mapping[int, float] | None = None,
     ) -> np.ndarray:
         """Advance trapping, recombination, implicit charge relaxation, and breakdown clamping."""
-        if dt_ns <= 0.0:
-            raise ValueError(f"dt_ns must be > 0, got {dt_ns}")
+        dt_val = float(dt_ns)
+        if not math.isfinite(dt_val) or dt_val <= 0.0:
+            raise ValueError(f"dt_ns must be finite and > 0, got {dt_ns}")
+        t_val = float(temperature_K)
+        if not math.isfinite(t_val) or t_val <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+        dt_ns = dt_val
+        temperature_K = t_val
 
         # 1. Current electric field magnitude
         e_vec = poisson_solver.compute_electric_field()
@@ -505,7 +600,9 @@ class ChargeTransportModel:
             if discharge_mask.shape[2] > 1:
                 discharge_mask[:, :, 1:] |= bd_mask[:, :, :-1]
                 discharge_mask[:, :, :-1] |= bd_mask[:, :, 1:]
-            discharge_mask &= self._is_insulator & (~poisson_solver.dirichlet_mask)
+            discharge_mask &= (
+                self._is_insulator | (self._breakdown_field_V_nm > 0.0)
+            ) & (~poisson_solver.dirichlet_mask)
 
             scale = 1.0 / max_over
             self.n_free[discharge_mask] *= scale

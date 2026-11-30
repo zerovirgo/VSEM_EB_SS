@@ -287,18 +287,20 @@ def quantize_adc_16bit(
     voltage_V: np.ndarray,
     v_min_V: float = 0.0,
     v_max_V: float = 10.0,
+    *,
+    flag_underflow: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Quantize an analog voltage array to unsigned 16-bit ADC counts.
 
     Values at or above ``v_max_V`` clip to ``65535`` and are flagged as
     saturated. Values strictly below ``v_min_V`` clip to ``0`` and are flagged
-    as saturated (underflow); exact ``v_min_V`` (e.g. ``0.0 V`` dark baseline)
-    is not flagged as saturated.
+    as saturated (underflow) when ``flag_underflow=True``; exact ``v_min_V``
+    (e.g. ``0.0 V`` dark baseline) is not flagged as saturated.
     """
     if v_max_V <= v_min_V:
         raise ValueError(f"v_max_V ({v_max_V}) must exceed v_min_V ({v_min_V})")
     v = np.asarray(voltage_V, dtype=np.float64)
-    saturated = (v >= v_max_V) | (v < v_min_V)
+    saturated = (v >= v_max_V) | (v < v_min_V) if flag_underflow else (v >= v_max_V)
     norm = np.clip((v - v_min_V) / (v_max_V - v_min_V), 0.0, 1.0)
     counts = np.rint(norm * 65535.0).astype(np.uint16)
     return counts, saturated.astype(np.bool_)

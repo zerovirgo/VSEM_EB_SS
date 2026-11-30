@@ -371,7 +371,11 @@ class MaterialCrossSections:
 
     def total_imfp_nm(self, energy_eV: float, temperature_K: float = 300.0) -> float:
         """Total mean free path combining all active scattering channels (nm)."""
-        if self.material.category == MaterialCategory.VACUUM or energy_eV <= 0.0:
+        if not math.isfinite(energy_eV) or energy_eV <= 0.0:
+            raise ValueError(f"energy_eV must be finite and > 0, got {energy_eV}")
+        if not math.isfinite(temperature_K) or temperature_K <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+        if self.material.category == MaterialCategory.VACUUM:
             return math.inf
         r_el = self.elastic_inv_mfp_nm_inv(energy_eV)
         r_in = self.inelastic_inv_mfp_nm_inv(energy_eV)
@@ -484,10 +488,14 @@ class MaterialCrossSections:
             where dE_eV > 0 is energy lost by the primary electron and
             dE_eV < 0 is energy gained (LO phonon absorption).
         """
+        if not math.isfinite(energy_eV) or energy_eV <= 0.0:
+            raise ValueError(f"energy_eV must be finite and > 0, got {energy_eV}")
+        if not math.isfinite(temperature_K) or temperature_K <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
         if rng is None:
             rng = np.random.default_rng()
 
-        if self.material.category == MaterialCategory.VACUUM or energy_eV <= 0.0:
+        if self.material.category == MaterialCategory.VACUUM:
             return (ProcessType.TERMINATED, 0.0, 1.0, 0.0, 0.0)
 
         r_el = self.elastic_inv_mfp_nm_inv(energy_eV)

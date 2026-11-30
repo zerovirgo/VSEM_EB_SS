@@ -95,12 +95,46 @@ class ETDConfig:
     adc_v_max_V: float = 10.0
     se_zero_bias_efficiency: float = 0.15
     se_saturation_bias_V: float = 80.0
+    dark_current_nA: float = 0.0
+    thermal_noise_enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.scintillator not in SCINTILLATOR_DB:
             raise ValueError(
                 f"Unsupported scintillator {self.scintillator!r}; "
                 f"expected one of {sorted(SCINTILLATOR_DB)}"
+            )
+        float_fields = (
+            "grid_bias_V",
+            "post_accel_V",
+            "al_dead_layer_nm",
+            "light_pipe_efficiency",
+            "photocathode_qe",
+            "pmt_gain",
+            "pmt_excess_noise_factor",
+            "load_resistance_ohm",
+            "bandwidth_MHz",
+            "temperature_K",
+            "dead_time_ns",
+            "adc_v_min_V",
+            "adc_v_max_V",
+            "se_zero_bias_efficiency",
+            "se_saturation_bias_V",
+            "dark_current_nA",
+        )
+        for fname in float_fields:
+            raw_val = getattr(self, fname)
+            if not math.isfinite(float(raw_val)):
+                raise ValueError(f"{fname} must be finite, got {raw_val}")
+        if self.al_threshold_eV is not None and not math.isfinite(float(self.al_threshold_eV)):
+            raise ValueError(f"al_threshold_eV must be finite, got {self.al_threshold_eV}")
+        if not (-200.0 <= self.grid_bias_V <= 1000.0):
+            raise ValueError(
+                f"grid_bias_V must be finite and in [-200.0, 1000.0] V, got {self.grid_bias_V}"
+            )
+        if self.dark_current_nA < 0.0:
+            raise ValueError(
+                f"dark_current_nA must be finite and non-negative, got {self.dark_current_nA}"
             )
         if self.post_accel_V < 0.0:
             raise ValueError(f"post_accel_V must be non-negative, got {self.post_accel_V}")
@@ -287,7 +321,8 @@ class EverhartThornleyDetector(DetectorBase):
 
         # 4. Analog current (nA) & unfiltered voltage (V)
         dwell_s = scan_config.dwell_time_ns * 1.0e-9
-        current_A = anode_charge_C / dwell_s
+        i_dark_A = cfg.dark_current_nA * 1.0e-9
+        current_A = anode_charge_C / dwell_s + i_dark_A
         signal_analog_nA = current_A * 1.0e9
         voltage_raw_V = current_A * cfg.load_resistance_ohm
 
@@ -302,7 +337,7 @@ class EverhartThornleyDetector(DetectorBase):
         filtered_voltage_V = apply_rc_bandwidth_filter(voltage_scint_V, scan_config, tau_amp_ns)
 
         # 6. Johnson-Nyquist thermal noise
-        if cfg.temperature_K > 0.0 and cfg.bandwidth_MHz > 0.0:
+        if cfg.thermal_noise_enabled and cfg.temperature_K > 0.0 and cfg.bandwidth_MHz > 0.0:
             enbw_Hz = 0.5 * math.pi * cfg.bandwidth_MHz * 1.0e6
             johnson_rms_V = math.sqrt(4.0 * K_B_J_K * cfg.temperature_K * cfg.load_resistance_ohm * enbw_Hz)
             filtered_voltage_V = filtered_voltage_V + gen.normal(0.0, johnson_rms_V, size=(ny, nx))
@@ -317,6 +352,7 @@ class EverhartThornleyDetector(DetectorBase):
             filtered_voltage_V,
             v_min_V=cfg.adc_v_min_V,
             v_max_V=cfg.adc_v_max_V,
+            flag_underflow=(cfg.adc_v_min_V < 0.0),
         )
 
         return DetectorDigi(
@@ -339,7 +375,7 @@ class EverhartThornleyDetector(DetectorBase):
                 "tau_scint_ns": tau_scint_ns,
                 "tau_amp_ns": tau_amp_ns,
                 "johnson_rms_V": johnson_rms_V,
-                "dark_baseline_nA": 0.0,
+                "dark_baseline_nA": cfg.dark_current_nA,
                 "electronic_noise_rms_nA": electronic_noise_rms_nA,
                 "rejected_by_grid": rejected_by_grid,
                 "below_al_threshold_hits": below_al_threshold,

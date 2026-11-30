@@ -807,6 +807,21 @@ def _cuda_surface_barrier_transmission(e_perp_eV, delta_u_eV):
 
 
 @cuda.jit(device=True)
+def _cuda_quantum_barrier_transmission(energy_eV, cos_theta, barrier_eV):
+    if (
+        math.isnan(energy_eV)
+        or math.isnan(cos_theta)
+        or math.isnan(barrier_eV)
+        or energy_eV <= 0.0
+        or cos_theta <= 0.0
+    ):
+        return 0.0
+    c = cos_theta if cos_theta <= 1.0 else 1.0
+    e_perp = energy_eV * c * c
+    return _cuda_surface_barrier_transmission(e_perp, barrier_eV)
+
+
+@cuda.jit(device=True)
 def _cuda_rotate_direction(dx, dy, dz, cos_th, phi):
     sin_th_sq = 1.0 - cos_th * cos_th
     sin_th = math.sqrt(sin_th_sq) if sin_th_sq > 0.0 else 0.0

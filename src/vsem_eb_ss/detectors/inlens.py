@@ -53,8 +53,10 @@ def wien_fields_to_center_energy_eV(wien_E_V_nm: float, wien_B_T: float) -> floa
     """
     e_abs = abs(float(wien_E_V_nm))
     b_abs = abs(float(wien_B_T))
-    if b_abs <= 0.0:
-        raise ValueError(f"wien_B_T must be non-zero, got {wien_B_T}")
+    if not math.isfinite(e_abs):
+        raise ValueError(f"wien_E_V_nm must be finite, got {wien_E_V_nm}")
+    if not math.isfinite(b_abs) or b_abs <= 0.0:
+        raise ValueError(f"wien_B_T must be finite and non-zero, got {wien_B_T}")
     v_nm_ns = (e_abs * V_PER_NM_TO_V_M) / b_abs
     if v_nm_ns >= C_NM_NS:
         raise ValueError(
@@ -91,8 +93,36 @@ class InLensConfig:
     dead_time_mode: str = "non_paralyzable"
     adc_v_min_V: float = 0.0
     adc_v_max_V: float = 10.0
+    dark_current_nA: float = 0.0
+    thermal_noise_enabled: bool = True
 
     def __post_init__(self) -> None:
+        float_fields = (
+            "se1_collection_efficiency",
+            "se2_collection_efficiency",
+            "se4_collection_efficiency",
+            "bse_collection_efficiency",
+            "retarding_grid_V",
+            "retarding_resolution_eV",
+            "wien_fwhm_eV",
+            "gain",
+            "excess_noise_factor",
+            "load_resistance_ohm",
+            "bandwidth_MHz",
+            "temperature_K",
+            "dead_time_ns",
+            "adc_v_min_V",
+            "adc_v_max_V",
+            "dark_current_nA",
+        )
+        for fname in float_fields:
+            raw_val = getattr(self, fname)
+            if not math.isfinite(float(raw_val)):
+                raise ValueError(f"{fname} must be finite, got {raw_val}")
+        for opt_fname in ("wien_center_eV", "wien_E_V_nm", "wien_B_T"):
+            opt_val = getattr(self, opt_fname)
+            if opt_val is not None and not math.isfinite(float(opt_val)):
+                raise ValueError(f"{opt_fname} must be finite, got {opt_val}")
         for attr in (
             "se1_collection_efficiency",
             "se2_collection_efficiency",
@@ -137,6 +167,10 @@ class InLensConfig:
             raise ValueError(f"Invalid dead_time_mode {self.dead_time_mode!r}")
         if self.adc_v_max_V <= self.adc_v_min_V:
             raise ValueError("adc_v_max_V must exceed adc_v_min_V")
+        if self.dark_current_nA < 0.0:
+            raise ValueError(
+                f"dark_current_nA must be finite and non-negative, got {self.dark_current_nA}"
+            )
 
     @property
     def effective_wien_center_eV(self) -> float | None:
@@ -303,7 +337,8 @@ class InLensDetector(DetectorBase):
             charge_C[iy, ix] += n_out * E_CHARGE_C
 
         dwell_s = scan_config.dwell_time_ns * 1.0e-9
-        current_A = charge_C / dwell_s
+        i_dark_A = cfg.dark_current_nA * 1.0e-9
+        current_A = charge_C / dwell_s + i_dark_A
         signal_analog_nA = current_A * 1.0e9
         voltage_raw_V = current_A * cfg.load_resistance_ohm
 
@@ -314,7 +349,7 @@ class InLensDetector(DetectorBase):
         )
         filtered_voltage_V = apply_rc_bandwidth_filter(voltage_raw_V, scan_config, tau_amp_ns)
 
-        if cfg.temperature_K > 0.0 and cfg.bandwidth_MHz > 0.0:
+        if cfg.thermal_noise_enabled and cfg.temperature_K > 0.0 and cfg.bandwidth_MHz > 0.0:
             enbw_Hz = 0.5 * math.pi * cfg.bandwidth_MHz * 1.0e6
             johnson_rms_V = math.sqrt(4.0 * K_B_J_K * cfg.temperature_K * cfg.load_resistance_ohm * enbw_Hz)
             filtered_voltage_V = filtered_voltage_V + gen.normal(0.0, johnson_rms_V, size=(ny, nx))
@@ -328,6 +363,7 @@ class InLensDetector(DetectorBase):
             filtered_voltage_V,
             v_min_V=cfg.adc_v_min_V,
             v_max_V=cfg.adc_v_max_V,
+            flag_underflow=(cfg.adc_v_min_V < 0.0),
         )
 
         return DetectorDigi(
@@ -352,7 +388,7 @@ class InLensDetector(DetectorBase):
                 "wien_fwhm_eV": cfg.wien_fwhm_eV,
                 "tau_amp_ns": tau_amp_ns,
                 "johnson_rms_V": johnson_rms_V,
-                "dark_baseline_nA": 0.0,
+                "dark_baseline_nA": cfg.dark_current_nA,
                 "electronic_noise_rms_nA": electronic_noise_rms_nA,
                 "total_input_hits": len(det_hits),
                 "accepted_hits": len(accepted_hits),

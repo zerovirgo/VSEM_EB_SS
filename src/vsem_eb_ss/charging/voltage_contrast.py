@@ -223,7 +223,14 @@ class ChargingSolver:
         domain_max_nm: tuple[float, float, float] | None = None,
         domain_bcs: DomainBCs | None = None,
         dielectric_material: GeoMaterial | str = "SiO2",
+        breakdown_field_V_nm: float | None = None,
     ) -> None:
+        if breakdown_field_V_nm is not None:
+            bd = float(breakdown_field_V_nm)
+            if not math.isfinite(bd) or bd < 0.0:
+                raise ValueError(
+                    f"breakdown_field_V_nm must be finite and >= 0, got {breakdown_field_V_nm}"
+                )
         self._standalone_mode = False
         if grid is None:
             if grid_shape is None or domain_min_nm is None or domain_max_nm is None:
@@ -263,12 +270,16 @@ class ChargingSolver:
                 grid=grid,
                 material_id_grid=np.zeros(shp, dtype=np.int32),
                 material_map={0: VACUUM, 1: diel_mat},
+                breakdown_field_V_nm=breakdown_field_V_nm,
             )
             self._standalone_mode = True
         elif poisson_solver is None or transport_model is None:
             raise TypeError(
                 "ChargingSolver requires poisson_solver and transport_model when grid is provided."
             )
+        elif breakdown_field_V_nm is not None:
+            transport_model._breakdown_field_override_V_nm = float(breakdown_field_V_nm)
+            transport_model._refresh_material_properties()
 
         self.grid = grid
         self.poisson_solver = poisson_solver

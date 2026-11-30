@@ -68,10 +68,34 @@ class BSESSDConfig:
     dead_time_mode: str = "non_paralyzable"
     adc_v_min_V: float = 0.0
     adc_v_max_V: float = 10.0
+    thermal_noise_enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.n_quadrants < 1 or self.n_rings < 1:
             raise ValueError("n_quadrants and n_rings must be >= 1")
+        float_fields = (
+            "dead_layer_nm",
+            "eh_pair_energy_eV",
+            "fano_factor",
+            "charge_collection_efficiency",
+            "tia_gain_ohm",
+            "bandwidth_MHz",
+            "dark_current_pA",
+            "temperature_K",
+            "dead_time_ns",
+            "adc_v_min_V",
+            "adc_v_max_V",
+        )
+        for fname in float_fields:
+            raw_val = getattr(self, fname)
+            if not math.isfinite(float(raw_val)):
+                raise ValueError(f"{fname} must be finite, got {raw_val}")
+        if self.dead_layer_threshold_eV is not None and not math.isfinite(
+            float(self.dead_layer_threshold_eV)
+        ):
+            raise ValueError(
+                f"dead_layer_threshold_eV must be finite, got {self.dead_layer_threshold_eV}"
+            )
         if self.dead_layer_nm < 0.0:
             raise ValueError("dead_layer_nm must be non-negative")
         if self.dead_layer_threshold_eV is not None and self.dead_layer_threshold_eV < 0.0:
@@ -126,6 +150,13 @@ class SegmentedBSEDetector(DetectorBase):
                 cfg_kwargs.setdefault("dead_layer_threshold_eV", cfg_kwargs.pop("E_th_eV"))
             if "eh_energy_eV" in cfg_kwargs:
                 cfg_kwargs.setdefault("eh_pair_energy_eV", cfg_kwargs.pop("eh_energy_eV"))
+            if "dark_current_nA" in cfg_kwargs:
+                dark_nA = float(cfg_kwargs.pop("dark_current_nA"))
+                if not math.isfinite(dark_nA) or dark_nA < 0.0:
+                    raise ValueError(
+                        f"dark_current_nA must be finite and non-negative, got {dark_nA}"
+                    )
+                cfg_kwargs["dark_current_pA"] = dark_nA * 1000.0
             adc_bits = cfg_kwargs.pop("adc_bits", None)
             if adc_bits is not None and int(adc_bits) <= 0:
                 raise ValueError(f"adc_bits must be positive, got {adc_bits}")
@@ -241,7 +272,7 @@ class SegmentedBSEDetector(DetectorBase):
             i_dark_shot_rms_A = 0.0
             dark_shot_rms_V = 0.0
 
-        if cfg.temperature_K > 0.0 and enbw_Hz > 0.0:
+        if cfg.thermal_noise_enabled and cfg.temperature_K > 0.0 and enbw_Hz > 0.0:
             johnson_rms_V = math.sqrt(4.0 * K_B_J_K * cfg.temperature_K * cfg.tia_gain_ohm * enbw_Hz)
             filtered_voltage_V = filtered_voltage_V + rng.normal(0.0, johnson_rms_V, size=(ny, nx))
         else:
@@ -255,6 +286,7 @@ class SegmentedBSEDetector(DetectorBase):
             filtered_voltage_V,
             v_min_V=cfg.adc_v_min_V,
             v_max_V=cfg.adc_v_max_V,
+            flag_underflow=(cfg.adc_v_min_V < 0.0),
         )
 
         ring_idx = seg_id // cfg.n_quadrants
@@ -341,6 +373,7 @@ class SegmentedBSEDetector(DetectorBase):
             total_voltage,
             v_min_V=self.config.adc_v_min_V,
             v_max_V=self.config.adc_v_max_V,
+            flag_underflow=(self.config.adc_v_min_V < 0.0),
         )
 
         synth = self.synthesize_channels(segment_digis) if segment_digis else {}

@@ -715,6 +715,7 @@ class FinFET:
     wafer_width_x_nm: float = 200.0
     wafer_width_y_nm: float = 200.0
     world_margin_nm: float = 200.0
+    fin_pitch_nm: float | None = None
 
     def __post_init__(self) -> None:
         dims = (
@@ -732,8 +733,16 @@ class FinFET:
             self.wafer_width_y_nm,
             self.world_margin_nm,
         )
-        if any(float(d) <= 0.0 for d in dims):
-            raise ValueError("All FinFET dimensions must be positive")
+        if any(not math.isfinite(float(d)) or float(d) <= 0.0 for d in dims):
+            raise ValueError("All FinFET dimensions must be finite and positive")
+        if self.fin_pitch_nm is not None:
+            pitch = float(self.fin_pitch_nm)
+            if not math.isfinite(pitch) or pitch <= 0.0:
+                raise ValueError(f"fin_pitch_nm must be finite and positive, got {self.fin_pitch_nm}")
+            if float(self.fin_width_nm) >= pitch:
+                raise ValueError(
+                    f"fin_width_nm ({self.fin_width_nm}) must be < fin_pitch_nm ({self.fin_pitch_nm})"
+                )
         if self.gate_width_x_nm <= self.fin_width_nm + 2.0 * self.gate_oxide_thickness_nm:
             raise ValueError("gate_width_x_nm must exceed fin_width_nm + 2*gate_oxide_thickness_nm")
         if self.fin_length_nm <= self.gate_length_nm + 2.0 * self.spacer_thickness_nm:

@@ -363,6 +363,8 @@ def save_root(
     sem_image: SEMImage | None = None,
 ) -> Path:
     """Save ``SimResult`` and/or ``SEMImage`` to a pure-Python ROOT ``TTree`` file."""
+    if sim_result is None and sem_image is None:
+        raise ValueError("At least one of sim_result or sem_image must be provided")
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sim = sim_result if sim_result is not None else SimResult()
@@ -807,7 +809,10 @@ def load_parquet(path: str | Path) -> tuple[SimResult, SEMImage | None]:
         ):
             raise ValueError(f"Invalid Parquet auxiliary sidecar filename: {sidecar_name!r}")
         base_dir = in_path.parent.resolve()
-        sidecar_path = (base_dir / sidecar_name).resolve()
+        raw_sidecar = base_dir / sidecar_name
+        if raw_sidecar.is_symlink():
+            raise ValueError(f"Parquet auxiliary sidecar must not be a symlink: {sidecar_name!r}")
+        sidecar_path = raw_sidecar.resolve()
         if sidecar_path.parent != base_dir:
             raise ValueError(
                 f"Parquet auxiliary sidecar escapes target directory: {sidecar_name!r}"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -92,10 +93,47 @@ class ACCConfig:
 
     def __post_init__(self) -> None:
         self.mode = ACCMode(self.mode)
+        float_fields = (
+            "target_surface_potential_V",
+            "nominal_E_ext_V_nm",
+            "nominal_V_ret_V",
+            "pre_scan_flood_duration_ns",
+            "flood_trigger_threshold_V",
+            "flood_current_pA",
+            "electron_flood_energy_eV",
+            "ion_flood_energy_eV",
+            "flood_suppress_E_ext_V_nm",
+            "frame_period_ns",
+            "extractor_duty_cycle",
+            "extractor_E_ext_V_nm",
+            "suppressor_E_ext_V_nm",
+            "extractor_V_ret_V",
+            "suppressor_V_ret_V",
+            "kp",
+            "ki",
+            "kd",
+            "integral_limit_V_ns",
+            "E_ext_min_V_nm",
+            "E_ext_max_V_nm",
+            "V_ret_min_V",
+            "V_ret_max_V",
+            "E_ext_gain_V_nm_per_V",
+            "V_ret_gain_V_per_V",
+        )
+        for fname in float_fields:
+            val = float(getattr(self, fname))
+            if not math.isfinite(val):
+                raise ValueError(f"{fname} must be finite, got {getattr(self, fname)}")
         if self.pre_scan_flood_duration_ns < 0.0:
             raise ValueError("pre_scan_flood_duration_ns must be >= 0")
         if self.flood_trigger_threshold_V < 0.0:
             raise ValueError("flood_trigger_threshold_V must be >= 0")
+        if self.flood_current_pA < 0.0:
+            raise ValueError("flood_current_pA must be >= 0")
+        if self.electron_flood_energy_eV <= 0.0:
+            raise ValueError("electron_flood_energy_eV must be > 0")
+        if self.ion_flood_energy_eV <= 0.0:
+            raise ValueError("ion_flood_energy_eV must be > 0")
         if self.frame_period_ns <= 0.0:
             raise ValueError("frame_period_ns must be > 0")
         if not (0.0 <= self.extractor_duty_cycle <= 1.0):
@@ -137,6 +175,22 @@ class ACCController:
                 cfg_kwargs["frame_period_ns"] = float(period_ns)
             if setpoint_V is not None:
                 cfg_kwargs["target_surface_potential_V"] = float(setpoint_V)
+            if "max_E_ext_V_nm" in cfg_kwargs:
+                max_e = float(cfg_kwargs.pop("max_E_ext_V_nm"))
+                if not math.isfinite(max_e) or max_e < 0.0:
+                    raise ValueError(f"max_E_ext_V_nm must be finite and >= 0, got {max_e}")
+                cfg_kwargs["E_ext_max_V_nm"] = max_e
+                cfg_kwargs.setdefault("E_ext_min_V_nm", -max_e)
+            if "max_V_ret_V" in cfg_kwargs:
+                max_v = float(cfg_kwargs.pop("max_V_ret_V"))
+                if not math.isfinite(max_v) or max_v < 0.0:
+                    raise ValueError(f"max_V_ret_V must be finite and >= 0, got {max_v}")
+                cfg_kwargs["V_ret_max_V"] = max_v
+                cfg_kwargs.setdefault("V_ret_min_V", -max_v)
+            if "flood_energy_eV" in cfg_kwargs:
+                f_e = float(cfg_kwargs.pop("flood_energy_eV"))
+                cfg_kwargs["electron_flood_energy_eV"] = f_e
+                cfg_kwargs["ion_flood_energy_eV"] = f_e
             self.config = ACCConfig(**cfg_kwargs)
         else:
             self.config = config if config is not None else ACCConfig()
@@ -217,6 +271,12 @@ class ACCController:
         cfg = self.config
         t = float(time_ns)
         v_surf = float(current_surface_potential_V)
+        if not math.isfinite(t) or t < 0.0:
+            raise ValueError(f"time_ns must be finite and >= 0, got {time_ns}")
+        if not math.isfinite(v_surf):
+            raise ValueError(
+                f"current_surface_potential_V must be finite, got {current_surface_potential_V}"
+            )
         error_V = cfg.target_surface_potential_V - v_surf
 
         if cfg.mode == ACCMode.OFF:
