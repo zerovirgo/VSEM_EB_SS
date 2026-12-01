@@ -768,9 +768,12 @@ class TransportEngine:
         backend: str = "auto",
     ) -> SimResult:
         """Execute coupled particle transport for ``beam_events`` and return :class:`SimResult`."""
+        t_val = float(temperature_K)
+        if not math.isfinite(t_val) or t_val <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
         active_backend = select_backend(backend)
         compiled, nav = _resolve_geometry(geometry)
-        mats = self._get_compiled_materials(compiled, temperature_K=temperature_K)
+        mats = self._get_compiled_materials(compiled, temperature_K=t_val)
 
         events = list(beam_events)
         if len(events) == 0:

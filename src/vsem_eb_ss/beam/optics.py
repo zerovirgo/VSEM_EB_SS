@@ -77,10 +77,32 @@ class BeamConfig:
             self.working_distance_nm = float(working_distance_mm) * 1.0e6
         if self.probe_diameter_nm is not None:
             self.probe_diameter_nm = float(self.probe_diameter_nm)
-            if self.probe_diameter_nm < 0.0:
+            if not math.isfinite(self.probe_diameter_nm) or self.probe_diameter_nm < 0.0:
                 raise ValueError(
-                    f"probe_diameter_nm must be >= 0, got {self.probe_diameter_nm}"
+                    f"probe_diameter_nm must be finite and >= 0, got {self.probe_diameter_nm}"
                 )
+        for fname in (
+            "energy_eV",
+            "beam_current_pA",
+            "source_size_nm",
+            "convergence_angle_rad",
+            "spherical_aberration_nm",
+            "chromatic_aberration_nm",
+            "energy_spread_eV",
+            "defocus_nm",
+            "astigmatism_nm",
+            "astigmatism_angle_deg",
+            "tilt_polar_deg",
+            "tilt_azimuth_deg",
+            "working_distance_nm",
+            "emission_z_nm",
+            "focus_z_nm",
+            "temperature_K",
+            "ref_temperature_K",
+        ):
+            val = float(getattr(self, fname))
+            if not math.isfinite(val):
+                raise ValueError(f"{fname} must be finite, got {getattr(self, fname)}")
         if not (MIN_BEAM_ENERGY_EV <= self.energy_eV <= MAX_BEAM_ENERGY_EV):
             raise ValueError(
                 f"energy_eV must be in [{MIN_BEAM_ENERGY_EV}, {MAX_BEAM_ENERGY_EV}] eV, "
@@ -130,6 +152,12 @@ class BeamConfig:
             float(self.drift_temp_coeff_nm_s_K[0]),
             float(self.drift_temp_coeff_nm_s_K[1]),
         )
+        if not all(math.isfinite(v) for v in self.drift_velocity_nm_s):
+            raise ValueError(f"drift_velocity_nm_s must be finite, got {self.drift_velocity_nm_s}")
+        if not all(math.isfinite(v) for v in self.drift_temp_coeff_nm_s_K):
+            raise ValueError(
+                f"drift_temp_coeff_nm_s_K must be finite, got {self.drift_temp_coeff_nm_s_K}"
+            )
 
 
 @dataclass(frozen=True)
@@ -237,7 +265,17 @@ class BeamOptics:
         return self.psf_diameter_nm()
 
     def spot_sigma_xy_nm(self, z_offset_nm: float = 0.0) -> tuple[float, float]:
-        """Return anisotropic Gaussian probe sigmas ``(sigma_x, sigma_y)`` (nm) at ``z_offset_nm``."""
+        """Return Gaussian probe sigmas ``(sigma_x, sigma_y)`` (nm) at axial plane ``z_offset_nm``.
+
+        With astigmatism ``Delta_z_ast``, the two principal line foci lie at
+        ``defocus_nm + z_offset_nm = +/- 0.5 * astigmatism_nm``, while
+        ``defocus_nm + z_offset_nm == 0`` is the circle of least confusion
+        (isotropic ``sigma_x == sigma_y``). By contrast, :meth:`psf_breakdown`
+        reports the principal line-focus major/minor envelope
+        ``(sigma_major_nm, sigma_minor_nm)``; both satisfy the exact RMS identity
+        ``hypot(sigma_major_nm, sigma_minor_nm) == hypot(sigma_x, sigma_y)`` at
+        ``z_offset_nm = 0.0``.
+        """
         cfg = self.config
         if cfg.probe_diameter_nm == 0.0:
             return (0.0, 0.0)

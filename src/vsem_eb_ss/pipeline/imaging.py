@@ -150,13 +150,16 @@ def normalize_lut(
     Non-finite pixels (``NaN``/``inf``) are excluded from percentile estimation
     and sanitized cleanly before scaling/casting.
     """
-    if not (0.0 <= low_percentile < high_percentile <= 100.0):
+    if (
+        not (math.isfinite(low_percentile) and math.isfinite(high_percentile))
+        or not (0.0 <= low_percentile < high_percentile <= 100.0)
+    ):
         raise ValueError(
-            f"Require 0 <= low_percentile < high_percentile <= 100, "
+            f"Require finite 0 <= low_percentile < high_percentile <= 100, "
             f"got ({low_percentile}, {high_percentile})"
         )
-    if gamma <= 0.0:
-        raise ValueError(f"gamma must be positive, got {gamma}")
+    if not math.isfinite(gamma) or gamma <= 0.0:
+        raise ValueError(f"gamma must be finite and positive, got {gamma}")
 
     arr = np.asarray(image, dtype=np.float64)
     dtype = np.dtype(out_dtype)

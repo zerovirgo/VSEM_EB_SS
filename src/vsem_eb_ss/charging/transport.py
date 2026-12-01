@@ -79,10 +79,20 @@ def ric_conductivity_S_m(
         and np.ndim(ric_k) == 0
         and np.ndim(ric_delta) == 0
     )
-    dose = np.maximum(np.asarray(dose_rate_Gy_s, dtype=np.float64), 0.0)
-    k = np.maximum(np.asarray(ric_k, dtype=np.float64), 0.0)
+    dose_raw = np.asarray(dose_rate_Gy_s, dtype=np.float64)
+    k_raw = np.asarray(ric_k, dtype=np.float64)
     delta = np.asarray(ric_delta, dtype=np.float64)
-    out = np.where((dose > 0.0) & (k > 0.0), k * np.power(np.where(dose > 0.0, dose, 1.0), delta), 0.0)
+    if not np.all(np.isfinite(dose_raw)) or np.any(dose_raw < 0.0):
+        raise ValueError("dose_rate_Gy_s must be finite and >= 0")
+    if not np.all(np.isfinite(k_raw)) or np.any(k_raw < 0.0):
+        raise ValueError("ric_k must be finite and >= 0")
+    if not np.all(np.isfinite(delta)):
+        raise ValueError("ric_delta must be finite")
+    out = np.where(
+        (dose_raw > 0.0) & (k_raw > 0.0),
+        k_raw * np.power(np.where(dose_raw > 0.0, dose_raw, 1.0), delta),
+        0.0,
+    )
     if is_scalar:
         return float(out)
     return out
@@ -298,9 +308,22 @@ class ChargeTransportModel:
             raise ValueError(f"material_id_grid shape {mid_arr.shape} != grid.shape {grid.shape}")
         self.material_id_grid = mid_arr.copy()
         self.material_map: dict[int, GeoMaterial] = {int(k): v for k, v in material_map.items()}
-        self.capture_rate_nm3_ns = float(capture_rate_nm3_ns)
-        self.recombination_rate_nm3_ns = float(recombination_rate_nm3_ns)
-        self.fn_barrier_eV = float(fn_barrier_eV)
+        cap_rate = float(capture_rate_nm3_ns)
+        if not math.isfinite(cap_rate) or cap_rate < 0.0:
+            raise ValueError(
+                f"capture_rate_nm3_ns must be finite and >= 0, got {capture_rate_nm3_ns}"
+            )
+        rec_rate = float(recombination_rate_nm3_ns)
+        if not math.isfinite(rec_rate) or rec_rate < 0.0:
+            raise ValueError(
+                f"recombination_rate_nm3_ns must be finite and >= 0, got {recombination_rate_nm3_ns}"
+            )
+        fn_bar = float(fn_barrier_eV)
+        if not math.isfinite(fn_bar) or fn_bar <= 0.0:
+            raise ValueError(f"fn_barrier_eV must be finite and > 0, got {fn_barrier_eV}")
+        self.capture_rate_nm3_ns = cap_rate
+        self.recombination_rate_nm3_ns = rec_rate
+        self.fn_barrier_eV = fn_bar
 
         shape = grid.shape
         self.n_free = np.zeros(shape, dtype=np.float64)
@@ -393,23 +416,29 @@ class ChargeTransportModel:
         energy_dep_eV: float = 0.0,
     ) -> None:
         """Deposit net charge (in elementary charges ``e``) and ionizing energy (eV) into cell ``(ix, iy, iz)``."""
+        q_val = float(charge_e)
+        e_val = float(energy_dep_eV)
+        if not math.isfinite(q_val):
+            raise ValueError(f"charge_e must be finite, got {charge_e}")
+        if not math.isfinite(e_val):
+            raise ValueError(f"energy_dep_eV must be finite, got {energy_dep_eV}")
         inv_vol = 1.0 / self.grid.cell_volume_nm3
-        if charge_e < 0.0:
-            dn = (-charge_e) * inv_vol
+        if q_val < 0.0:
+            dn = (-q_val) * inv_vol
             f_pol = self._polaron_trap_frac[ix, iy, iz]
             n_cap = self._trap_density_nm3[ix, iy, iz]
             dn_trap = min(dn * f_pol, max(0.0, n_cap - self.n_trapped[ix, iy, iz]))
             self.n_trapped[ix, iy, iz] += dn_trap
             self.n_free[ix, iy, iz] += dn - dn_trap
-        elif charge_e > 0.0:
-            dp = charge_e * inv_vol
+        elif q_val > 0.0:
+            dp = q_val * inv_vol
             self.p_free[ix, iy, iz] += dp
 
-        if energy_dep_eV > 0.0:
-            self.energy_dep_eV_accum[ix, iy, iz] += float(energy_dep_eV)
+        if e_val > 0.0:
+            self.energy_dep_eV_accum[ix, iy, iz] += e_val
             eh_e = self._eh_pair_energy_eV[ix, iy, iz]
             if eh_e > 0.0:
-                n_pairs = (float(energy_dep_eV) / eh_e) * inv_vol
+                n_pairs = (e_val / eh_e) * inv_vol
                 self.n_free[ix, iy, iz] += n_pairs
                 self.p_free[ix, iy, iz] += n_pairs
 
@@ -420,12 +449,27 @@ class ChargeTransportModel:
         temperature_K: float = 300.0,
     ) -> np.ndarray:
         """Compute total 3D electrical conductivity (S/m): dark + PF + RIC + FN + breakdown."""
+        t_val = float(temperature_K)
+        if not math.isfinite(t_val) or t_val <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+        dt_val = float(dt_ns)
+        if not math.isfinite(dt_val) or dt_val <= 0.0:
+            raise ValueError(f"dt_ns must be finite and > 0, got {dt_ns}")
+        e_mag_arr = np.asarray(e_field_mag_V_nm, dtype=np.float64)
+        if e_mag_arr.shape != self.grid.shape:
+            raise ValueError(
+                f"e_field_mag_V_nm shape {e_mag_arr.shape} != grid.shape {self.grid.shape}"
+            )
+        if not np.all(np.isfinite(e_mag_arr)):
+            raise ValueError("e_field_mag_V_nm must contain only finite values")
+        e_abs_arr = np.abs(e_mag_arr)
+
         sigma = np.zeros(self.grid.shape, dtype=np.float64)
         dose_rate = compute_dose_rate_Gy_s(
             self.energy_dep_eV_accum,
             self._density_g_cm3,
             self.grid.cell_volume_nm3,
-            dt_ns,
+            dt_val,
         )
         assert isinstance(dose_rate, np.ndarray)
 
@@ -434,32 +478,43 @@ class ChargeTransportModel:
             if mat is None or mat.category == MaterialCategory.VACUUM:
                 continue
             mask = self.material_id_grid == mid
-            e_sub = e_field_mag_V_nm[mask]
+            e_sub = e_abs_arr[mask]
             d_sub = dose_rate[mask]
 
             if mat.category == MaterialCategory.METAL:
-                sigma[mask] = mat.conductivity_S_m(temperature_K=temperature_K)
+                sigma[mask] = mat.conductivity_S_m(temperature_K=t_val)
                 continue
 
             sigma_ric = ric_conductivity_S_m(d_sub, mat.ric_k, mat.ric_delta)
 
             if mat.category == MaterialCategory.SEMICONDUCTOR:
-                sigma_int = mat.conductivity_S_m(temperature_K=temperature_K, dose_rate_Gy_s=0.0, e_field_V_nm=0.0)
+                sigma_int = mat.conductivity_S_m(
+                    temperature_K=t_val, dose_rate_Gy_s=0.0, e_field_V_nm=0.0
+                )
                 sigma[mask] = sigma_int + sigma_ric
                 continue
 
             # Insulator: dark * PF + thermally-activated hopping RIC + FN + breakdown
-            sigma_dark = mat.conductivity_S_m(temperature_K=temperature_K, dose_rate_Gy_s=0.0, e_field_V_nm=0.0)
+            e_trap = self.trap_depth_eV if self.trap_depth_eV is not None else mat.trap_energy_eV
+            if self.trap_depth_eV is not None:
+                temp_eff = max(t_val, 1.0)
+                dark_exp = e_trap / (2.0 * K_B_EV_K * 300.0) - e_trap / (2.0 * K_B_EV_K * temp_eff)
+                dark_exp = max(-700.0, min(700.0, dark_exp))
+                sigma_dark = float(mat.sigma_0_S_m * math.exp(dark_exp))
+            else:
+                sigma_dark = mat.conductivity_S_m(
+                    temperature_K=t_val, dose_rate_Gy_s=0.0, e_field_V_nm=0.0
+                )
             if mat.eps_r_inf > 0.0:
                 beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(mat.eps_r_inf)
-                delta_e_pf = np.minimum(mat.trap_energy_eV, beta_pf * np.sqrt(e_sub))
-                pf_exp = np.clip(delta_e_pf / (2.0 * K_B_EV_K * temperature_K), 0.0, 40.0)
+                delta_e_pf = np.minimum(e_trap, beta_pf * np.sqrt(e_sub))
+                pf_exp = np.clip(delta_e_pf / (2.0 * K_B_EV_K * t_val), 0.0, 40.0)
                 f_pf = np.exp(pf_exp)
             else:
                 f_pf = np.ones_like(e_sub)
 
             mu_ref = max(float(mat.mobility_cm2_Vs), 1.0e-30)
-            mu_t_cm2_Vs = float(mat.mobility_cm2_Vs_at(temperature_K))
+            mu_t_cm2_Vs = float(mat.mobility_cm2_Vs_at(t_val))
             mu_ratio = max(0.0, min(1.0e4, mu_t_cm2_Vs / mu_ref))
             sigma_ric_ins = sigma_ric * mu_ratio
 
@@ -478,11 +533,11 @@ class ChargeTransportModel:
             sigma_fn = np.where(e_si > 1.0e-12, j_fn / np.where(e_si > 1.0e-12, e_si, 1.0), 0.0)
 
             sigma_bd = np.zeros_like(e_sub)
-            if mat.breakdown_field_V_nm > 0.0:
-                over = e_sub >= mat.breakdown_field_V_nm
-                if np.any(over):
-                    overdrive = np.minimum(10.0, 10.0 * (e_sub[over] / mat.breakdown_field_V_nm - 1.0))
-                    sigma_bd[over] = np.minimum(1.0e4, np.exp(overdrive))
+            bd_sub = self._breakdown_field_V_nm[mask]
+            over = (bd_sub > 0.0) & (e_sub >= bd_sub)
+            if np.any(over):
+                overdrive = np.minimum(10.0, 10.0 * (e_sub[over] / bd_sub[over] - 1.0))
+                sigma_bd[over] = np.minimum(1.0e4, np.exp(overdrive))
 
             sigma[mask] = sigma_dark * f_pf + sigma_ric_ins + sigma_free + sigma_fn + sigma_bd
 
@@ -500,6 +555,7 @@ class ChargeTransportModel:
         e_mag_arr = np.asarray(e_field_mag_V_nm, dtype=np.float64)
         if not np.all(np.isfinite(e_mag_arr)):
             raise ValueError("e_field_mag_V_nm must be finite")
+        e_abs_arr = np.abs(e_mag_arr)
         rates = np.zeros(self.grid.shape, dtype=np.float64)
         for mid in self._unique_mids:
             mat = self.material_map.get(mid)
@@ -508,7 +564,7 @@ class ChargeTransportModel:
             if mat.attempt_freq_ns_inv <= 0.0:
                 continue
             mask = self.material_id_grid == mid
-            e_sub = e_mag_arr[mask]
+            e_sub = e_abs_arr[mask]
             e_trap = self.trap_depth_eV if self.trap_depth_eV is not None else mat.trap_energy_eV
             if mat.eps_r_inf > 0.0:
                 beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(mat.eps_r_inf)

@@ -480,6 +480,8 @@ def save_hdf5(
     sem_image: SEMImage | None = None,
 ) -> Path:
     """Save ``SimResult`` and/or ``SEMImage`` to an HDF5 file via ``h5py``."""
+    if sim_result is None and sem_image is None:
+        raise ValueError("At least one of sim_result or sem_image must be provided")
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sim = sim_result if sim_result is not None else SimResult()
@@ -742,6 +744,8 @@ def save_parquet(
     spilled to a sibling ``.vsem_aux`` sidecar file when larger so PyArrow's
     Thrift footer metadata limit is never exceeded.
     """
+    if sim_result is None and sem_image is None:
+        raise ValueError("At least one of sim_result or sem_image must be provided")
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if sim_result is None:

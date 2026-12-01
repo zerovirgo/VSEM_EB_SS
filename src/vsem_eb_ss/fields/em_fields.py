@@ -29,6 +29,8 @@ def _as_pos3(pos_nm: ArrayLike) -> np.ndarray:
     arr = np.asarray(pos_nm, dtype=np.float64)
     if arr.shape != (3,):
         raise ValueError(f"pos_nm must have shape (3,), got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"pos_nm must contain only finite values, got {arr}")
     return arr
 
 
@@ -36,6 +38,8 @@ def _as_pos_batch(pos_nm: ArrayLike) -> np.ndarray:
     arr = np.asarray(pos_nm, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[1] != 3:
         raise ValueError(f"pos_nm batch must have shape (N, 3), got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("pos_nm batch must contain only finite values")
     return arr
 
 
@@ -122,25 +126,35 @@ class ExtractorField(EMFieldComponent):
         enabled: bool = True,
     ) -> None:
         super().__init__(name=name, enabled=enabled)
-        if z_max_nm < z_min_nm:
-            raise ValueError(f"z_max_nm ({z_max_nm}) must be >= z_min_nm ({z_min_nm})")
-        if r_max_nm <= 0.0:
-            raise ValueError(f"r_max_nm must be > 0, got {r_max_nm}")
-        if edge_width_nm < 0.0:
-            raise ValueError(f"edge_width_nm must be >= 0, got {edge_width_nm}")
+        zmin = float(z_min_nm)
+        zmax = float(z_max_nm)
+        rmax = float(r_max_nm)
+        ew = float(edge_width_nm)
+        cx, cy = float(center_xy_nm[0]), float(center_xy_nm[1])
+        if not (math.isfinite(zmin) and math.isfinite(zmax)) or zmax < zmin:
+            raise ValueError(f"z_min_nm ({z_min_nm}) and z_max_nm ({z_max_nm}) must be finite with z_max_nm >= z_min_nm")
+        if math.isnan(rmax) or rmax <= 0.0:
+            raise ValueError(f"r_max_nm must be > 0 and not NaN, got {r_max_nm}")
+        if not math.isfinite(ew) or ew < 0.0:
+            raise ValueError(f"edge_width_nm must be finite and >= 0, got {edge_width_nm}")
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            raise ValueError(f"center_xy_nm entries must be finite, got {center_xy_nm!r}")
 
-        self.z_min_nm = float(z_min_nm)
-        self.z_max_nm = float(z_max_nm)
-        self.r_max_nm = float(r_max_nm)
-        self.center_xy_nm = (float(center_xy_nm[0]), float(center_xy_nm[1]))
-        self.edge_width_nm = float(edge_width_nm)
+        self.z_min_nm = zmin
+        self.z_max_nm = zmax
+        self.r_max_nm = rmax
+        self.center_xy_nm = (cx, cy)
+        self.edge_width_nm = ew
 
         if E_vec_V_nm is not None:
             vec = _as_pos3(E_vec_V_nm)
             self._E_vec = vec.copy()
             self.E_ext_V_nm = float(-vec[2])
         else:
-            self.E_ext_V_nm = float(E_ext_V_nm)
+            e_ext = float(E_ext_V_nm)
+            if not math.isfinite(e_ext):
+                raise ValueError(f"E_ext_V_nm must be finite, got {E_ext_V_nm}")
+            self.E_ext_V_nm = e_ext
             self._E_vec = np.array([0.0, 0.0, -self.E_ext_V_nm], dtype=np.float64)
 
     @classmethod
@@ -154,13 +168,17 @@ class ExtractorField(EMFieldComponent):
         name: str = "extractor",
     ) -> ExtractorField:
         """Create an ExtractorField from positive extractor voltage V_ext_V across gap_nm."""
-        if gap_nm <= 0.0:
-            raise ValueError(f"gap_nm must be > 0, got {gap_nm}")
-        e_ext = float(V_ext_V) / float(gap_nm)
+        v_ext = float(V_ext_V)
+        gap = float(gap_nm)
+        if not math.isfinite(v_ext):
+            raise ValueError(f"V_ext_V must be finite, got {V_ext_V}")
+        if not math.isfinite(gap) or gap <= 0.0:
+            raise ValueError(f"gap_nm must be finite and > 0, got {gap_nm}")
+        e_ext = v_ext / gap
         return cls(
             E_ext_V_nm=e_ext,
             z_min_nm=z_min_nm,
-            z_max_nm=z_min_nm + float(gap_nm),
+            z_max_nm=float(z_min_nm) + gap,
             r_max_nm=r_max_nm,
             edge_width_nm=edge_width_nm,
             name=name,
@@ -168,7 +186,10 @@ class ExtractorField(EMFieldComponent):
 
     def set_extractor_strength(self, E_ext_V_nm: float) -> None:
         """Update extraction field strength (positive = upward electron extraction)."""
-        self.E_ext_V_nm = float(E_ext_V_nm)
+        e_ext = float(E_ext_V_nm)
+        if not math.isfinite(e_ext):
+            raise ValueError(f"E_ext_V_nm must be finite, got {E_ext_V_nm}")
+        self.E_ext_V_nm = e_ext
         self._E_vec = np.array([0.0, 0.0, -self.E_ext_V_nm], dtype=np.float64)
 
     def evaluate(
@@ -230,20 +251,33 @@ class RetardingField(EMFieldComponent):
         enabled: bool = True,
     ) -> None:
         super().__init__(name=name, enabled=enabled)
-        if z_max_nm <= z_min_nm:
-            raise ValueError(f"z_max_nm ({z_max_nm}) must be > z_min_nm ({z_min_nm})")
-        if r_max_nm <= 0.0:
-            raise ValueError(f"r_max_nm must be > 0, got {r_max_nm}")
-        if edge_width_nm < 0.0:
-            raise ValueError(f"edge_width_nm must be >= 0, got {edge_width_nm}")
+        zmin = float(z_min_nm)
+        zmax = float(z_max_nm)
+        v_bot = float(V_bottom_V)
+        v_top = float(V_top_V)
+        rmax = float(r_max_nm)
+        ew = float(edge_width_nm)
+        cx, cy = float(center_xy_nm[0]), float(center_xy_nm[1])
+        if not (math.isfinite(zmin) and math.isfinite(zmax)) or zmax <= zmin:
+            raise ValueError(f"z_min_nm ({z_min_nm}) and z_max_nm ({z_max_nm}) must be finite with z_max_nm > z_min_nm")
+        if not math.isfinite(v_bot):
+            raise ValueError(f"V_bottom_V must be finite, got {V_bottom_V}")
+        if not math.isfinite(v_top):
+            raise ValueError(f"V_top_V must be finite, got {V_top_V}")
+        if math.isnan(rmax) or rmax <= 0.0:
+            raise ValueError(f"r_max_nm must be > 0 and not NaN, got {r_max_nm}")
+        if not math.isfinite(ew) or ew < 0.0:
+            raise ValueError(f"edge_width_nm must be finite and >= 0, got {edge_width_nm}")
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            raise ValueError(f"center_xy_nm entries must be finite, got {center_xy_nm!r}")
 
-        self.z_min_nm = float(z_min_nm)
-        self.z_max_nm = float(z_max_nm)
-        self.V_bottom_V = float(V_bottom_V)
-        self.V_top_V = float(V_top_V)
-        self.r_max_nm = float(r_max_nm)
-        self.center_xy_nm = (float(center_xy_nm[0]), float(center_xy_nm[1]))
-        self.edge_width_nm = float(edge_width_nm)
+        self.z_min_nm = zmin
+        self.z_max_nm = zmax
+        self.V_bottom_V = v_bot
+        self.V_top_V = v_top
+        self.r_max_nm = rmax
+        self.center_xy_nm = (cx, cy)
+        self.edge_width_nm = ew
 
     @property
     def E_z_V_nm(self) -> float:
@@ -251,7 +285,10 @@ class RetardingField(EMFieldComponent):
 
     def set_retarding_voltage(self, V_ret_V: float) -> None:
         """Set the top-plane retarding potential (V_top_V = V_ret_V)."""
-        self.V_top_V = float(V_ret_V)
+        v_ret = float(V_ret_V)
+        if not math.isfinite(v_ret):
+            raise ValueError(f"V_ret_V must be finite, got {V_ret_V}")
+        self.V_top_V = v_ret
 
     def evaluate(
         self,
@@ -317,14 +354,23 @@ class MagneticImmersionLens(EMFieldComponent):
         super().__init__(name=name, enabled=enabled)
         if profile not in ("glaser", "gaussian", "uniform"):
             raise ValueError(f"Unknown lens profile: {profile!r}")
-        if profile != "uniform" and a_nm <= 0.0:
-            raise ValueError(f"a_nm must be > 0 for profile={profile!r}, got {a_nm}")
+        b0 = float(B0_T)
+        a_val = float(a_nm)
+        z0 = float(z0_nm)
+        x0 = float(x0_nm)
+        y0 = float(y0_nm)
+        if not math.isfinite(b0):
+            raise ValueError(f"B0_T must be finite, got {B0_T}")
+        if not math.isfinite(a_val) or (profile != "uniform" and a_val <= 0.0):
+            raise ValueError(f"a_nm must be finite and > 0 for profile={profile!r}, got {a_nm}")
+        if not (math.isfinite(z0) and math.isfinite(x0) and math.isfinite(y0)):
+            raise ValueError(f"Lens center (x0_nm, y0_nm, z0_nm) must be finite, got ({x0_nm}, {y0_nm}, {z0_nm})")
 
-        self.B0_T = float(B0_T)
-        self.a_nm = float(a_nm)
-        self.z0_nm = float(z0_nm)
-        self.x0_nm = float(x0_nm)
-        self.y0_nm = float(y0_nm)
+        self.B0_T = b0
+        self.a_nm = a_val
+        self.z0_nm = z0
+        self.x0_nm = x0
+        self.y0_nm = y0
         self.profile: Literal["glaser", "gaussian", "uniform"] = profile
 
     def _bz_and_deriv(self, z_nm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -402,20 +448,33 @@ class WienFilter(EMFieldComponent):
         enabled: bool = True,
     ) -> None:
         super().__init__(name=name, enabled=enabled)
-        if z_max_nm <= z_min_nm:
-            raise ValueError(f"z_max_nm ({z_max_nm}) must be > z_min_nm ({z_min_nm})")
-        if r_max_nm <= 0.0:
-            raise ValueError(f"r_max_nm must be > 0, got {r_max_nm}")
-        if edge_width_nm < 0.0:
-            raise ValueError(f"edge_width_nm must be >= 0, got {edge_width_nm}")
+        e0 = float(E0_V_nm)
+        b0 = float(B0_T)
+        zmin = float(z_min_nm)
+        zmax = float(z_max_nm)
+        rmax = float(r_max_nm)
+        ew = float(edge_width_nm)
+        cx, cy = float(center_xy_nm[0]), float(center_xy_nm[1])
+        if not math.isfinite(e0):
+            raise ValueError(f"E0_V_nm must be finite, got {E0_V_nm}")
+        if not math.isfinite(b0):
+            raise ValueError(f"B0_T must be finite, got {B0_T}")
+        if math.isnan(zmin) or math.isnan(zmax) or zmax <= zmin:
+            raise ValueError(f"z_max_nm ({z_max_nm}) must be > z_min_nm ({z_min_nm}) and not NaN")
+        if math.isnan(rmax) or rmax <= 0.0:
+            raise ValueError(f"r_max_nm must be > 0 and not NaN, got {r_max_nm}")
+        if not math.isfinite(ew) or ew < 0.0:
+            raise ValueError(f"edge_width_nm must be finite and >= 0, got {edge_width_nm}")
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            raise ValueError(f"center_xy_nm entries must be finite, got {center_xy_nm!r}")
 
-        self.E0_V_nm = float(E0_V_nm)
-        self.B0_T = float(B0_T)
-        self.z_min_nm = float(z_min_nm)
-        self.z_max_nm = float(z_max_nm)
-        self.r_max_nm = float(r_max_nm)
-        self.center_xy_nm = (float(center_xy_nm[0]), float(center_xy_nm[1]))
-        self.edge_width_nm = float(edge_width_nm)
+        self.E0_V_nm = e0
+        self.B0_T = b0
+        self.z_min_nm = zmin
+        self.z_max_nm = zmax
+        self.r_max_nm = rmax
+        self.center_xy_nm = (cx, cy)
+        self.edge_width_nm = ew
 
     @classmethod
     def from_pass_energy(
@@ -430,17 +489,19 @@ class WienFilter(EMFieldComponent):
         name: str = "wien_filter",
     ) -> WienFilter:
         """Construct a Wien filter tuned to transmit electrons of kinetic energy ``pass_energy_eV``."""
-        if pass_energy_eV <= 0.0:
-            raise ValueError(f"pass_energy_eV must be > 0, got {pass_energy_eV}")
-        if B_T == 0.0:
-            raise ValueError("B_T must be non-zero for WienFilter.from_pass_energy")
+        e_pass = float(pass_energy_eV)
+        b_val = float(B_T)
+        if not math.isfinite(e_pass) or e_pass <= 0.0:
+            raise ValueError(f"pass_energy_eV must be finite and > 0, got {pass_energy_eV}")
+        if not math.isfinite(b_val) or b_val == 0.0:
+            raise ValueError("B_T must be finite and non-zero for WienFilter.from_pass_energy")
         if direction_z not in (-1, +1):
             raise ValueError(f"direction_z must be +1 or -1, got {direction_z}")
-        v0 = energy_to_speed_nm_ns(float(pass_energy_eV))
-        e0 = (direction_z * v0 * float(B_T)) / V_PER_NM_TO_V_M
+        v0 = energy_to_speed_nm_ns(e_pass)
+        e0 = (direction_z * v0 * b_val) / V_PER_NM_TO_V_M
         return cls(
             E0_V_nm=e0,
-            B0_T=float(B_T),
+            B0_T=b_val,
             z_min_nm=z_min_nm,
             z_max_nm=z_max_nm,
             r_max_nm=r_max_nm,
@@ -666,16 +727,22 @@ class DetectorEField(EMFieldComponent):
     ) -> None:
         super().__init__(name=name, enabled=enabled)
         self.center_nm = _as_pos3(center_nm).copy()
-        if radius_nm <= 0.0:
-            raise ValueError(f"radius_nm must be > 0, got {radius_nm}")
-        if screening_length_nm <= 0.0:
-            raise ValueError(f"screening_length_nm must be > 0, got {screening_length_nm}")
-        if max_range_nm <= 0.0:
-            raise ValueError(f"max_range_nm must be > 0, got {max_range_nm}")
-        self.radius_nm = float(radius_nm)
-        self.bias_V = float(bias_V)
-        self.screening_length_nm = float(screening_length_nm)
-        self.max_range_nm = float(max_range_nm)
+        rad = float(radius_nm)
+        bias = float(bias_V)
+        lam = float(screening_length_nm)
+        rmax = float(max_range_nm)
+        if not math.isfinite(rad) or rad <= 0.0:
+            raise ValueError(f"radius_nm must be finite and > 0, got {radius_nm}")
+        if not math.isfinite(bias):
+            raise ValueError(f"bias_V must be finite, got {bias_V}")
+        if math.isnan(lam) or lam <= 0.0:
+            raise ValueError(f"screening_length_nm must be > 0 and not NaN, got {screening_length_nm}")
+        if math.isnan(rmax) or rmax <= 0.0:
+            raise ValueError(f"max_range_nm must be > 0 and not NaN, got {max_range_nm}")
+        self.radius_nm = rad
+        self.bias_V = bias
+        self.screening_length_nm = lam
+        self.max_range_nm = rmax
 
     def evaluate(
         self,
@@ -753,8 +820,10 @@ class GridPotentialEField(EMFieldComponent):
         sp = np.asarray(spacing_nm, dtype=np.float64)
         if sp.ndim == 0:
             sp = np.full(3, float(sp), dtype=np.float64)
-        if sp.shape != (3,) or np.any(sp <= 0.0):
-            raise ValueError(f"spacing_nm must be positive scalar or shape (3,), got {spacing_nm}")
+        if sp.shape != (3,) or not np.all(np.isfinite(sp)) or np.any(sp <= 0.0):
+            raise ValueError(
+                f"spacing_nm must be finite positive scalar or shape (3,), got {spacing_nm}"
+            )
         self.spacing_nm = sp.copy()
         if outside_mode not in ("zero", "clamp"):
             raise ValueError(f"outside_mode must be 'zero' or 'clamp', got {outside_mode!r}")
@@ -775,8 +844,12 @@ class GridPotentialEField(EMFieldComponent):
     def update_potential(self, potential_V: ArrayLike) -> None:
         """Replace 3D potential array and recompute E = -grad(potential_V)."""
         phi = np.asarray(potential_V, dtype=np.float64)
-        if phi.ndim != 3:
-            raise ValueError(f"potential_V must be 3D array, got shape {phi.shape}")
+        if phi.ndim != 3 or any(dim < 1 for dim in phi.shape):
+            raise ValueError(
+                f"potential_V must be a non-empty 3D array with all dims >= 1, got shape {phi.shape}"
+            )
+        if not np.all(np.isfinite(phi)):
+            raise ValueError("potential_V must contain only finite values")
         self._potential_V = phi.copy()
         nx, ny, nz = phi.shape
         dx, dy, dz = self.spacing_nm
@@ -841,11 +914,10 @@ class GridPotentialEField(EMFieldComponent):
         """Evaluate trilinearly interpolated potential (V) at (3,) or (N, 3) positions."""
         arr = np.asarray(pos_nm, dtype=np.float64)
         if arr.ndim == 1:
-            if arr.shape != (3,):
-                raise ValueError(f"Expected shape (3,) or (N, 3), got {arr.shape}")
+            p = _as_pos3(arr)
             if not self.enabled:
                 return 0.0
-            return float(self._trilinear_scalar_batch(self._potential_V, arr[np.newaxis, :])[0])
+            return float(self._trilinear_scalar_batch(self._potential_V, p[np.newaxis, :])[0])
         pts = _as_pos_batch(arr)
         if not self.enabled or pts.shape[0] == 0:
             return np.zeros(pts.shape[0], dtype=np.float64)
@@ -1036,25 +1108,23 @@ class CompositeEMField:
         outside_mode: Literal["zero", "clamp"] = "zero",
     ) -> GridPotentialEField:
         """Install or update the dynamic 3D charging electric field component."""
-        existing = self.get_component(name)
-        if isinstance(existing, GridPotentialEField):
-            existing.origin_nm = _as_pos3(origin_nm).copy()
-            sp = np.asarray(spacing_nm, dtype=np.float64)
-            if sp.ndim == 0:
-                sp = np.full(3, float(sp), dtype=np.float64)
-            existing.spacing_nm = sp.copy()
-            existing.outside_mode = outside_mode
-            existing.update_potential(potential_V)
-            return existing
-        grid_field = GridPotentialEField(
+        validated = GridPotentialEField(
             origin_nm=origin_nm,
             spacing_nm=spacing_nm,
             potential_V=potential_V,
             outside_mode=outside_mode,
             name=name,
         )
-        self.add_component(grid_field)
-        return grid_field
+        existing = self.get_component(name)
+        if isinstance(existing, GridPotentialEField):
+            existing.origin_nm = validated.origin_nm
+            existing.spacing_nm = validated.spacing_nm
+            existing.outside_mode = validated.outside_mode
+            existing._potential_V = validated._potential_V
+            existing._E_grid = validated._E_grid
+            return existing
+        self.add_component(validated)
+        return validated
 
     def evaluate(
         self,

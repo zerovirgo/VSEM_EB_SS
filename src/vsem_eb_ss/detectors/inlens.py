@@ -249,34 +249,43 @@ class InLensDetector(DetectorBase):
 
     def retarding_transmission(self, energy_eV: float) -> float:
         """Retarding-field high-pass energy filter transmission in ``[0, 1]``."""
+        e_val = float(energy_eV)
+        if not math.isfinite(e_val) or e_val < 0.0:
+            return 0.0
         v_ret = self.config.retarding_grid_V
         if v_ret <= 0.0:
             return 1.0
         res = self.config.retarding_resolution_eV
         if res <= 0.0:
-            return 1.0 if energy_eV >= v_ret else 0.0
+            return 1.0 if e_val >= v_ret else 0.0
         # Smooth error-function high-pass centered at v_ret with width res
-        z = (energy_eV - v_ret) / (math.sqrt(2.0) * res)
+        z = (e_val - v_ret) / (math.sqrt(2.0) * res)
         return 0.5 * (1.0 + math.erf(z))
 
     def wien_transmission(self, energy_eV: float) -> float:
         """Wien ``E x B`` Gaussian band-pass filter transmission in ``[0, 1]``."""
+        e_val = float(energy_eV)
+        if not math.isfinite(e_val) or e_val < 0.0:
+            return 0.0
         center = self.config.effective_wien_center_eV
         if center is None:
             return 1.0
         fwhm = self.config.wien_fwhm_eV
-        arg = (energy_eV - center) / fwhm
+        arg = (e_val - center) / fwhm
         return math.exp(-4.0 * math.log(2.0) * arg * arg)
 
     def transmission(self, energy_eV: float, species: ParticleSpecies) -> float:
         """Combined species extraction, retarding high-pass, and Wien band-pass probability."""
+        e_val = float(energy_eV)
+        if not math.isfinite(e_val) or e_val < 0.0:
+            return 0.0
         eta_sp = self.species_efficiency(species)
         if eta_sp <= 0.0:
             return 0.0
-        t_ret = self.retarding_transmission(energy_eV)
+        t_ret = self.retarding_transmission(e_val)
         if t_ret <= 0.0:
             return 0.0
-        t_wien = self.wien_transmission(energy_eV)
+        t_wien = self.wien_transmission(e_val)
         return max(0.0, min(1.0, eta_sp * t_ret * t_wien))
 
     def _sample_amplified_electrons(self, rng: np.random.Generator) -> float:
@@ -307,10 +316,23 @@ class InLensDetector(DetectorBase):
         rejected_energy = 0
 
         for hit in det_hits:
+            ix, iy = int(hit.pixel_ix), int(hit.pixel_iy)
+            if not (0 <= ix < nx and 0 <= iy < ny):
+                continue
+            e_ent = float(hit.entry_energy_eV)
+            e_dep = float(hit.deposited_energy_eV)
+            tof = float(hit.tof_ns)
+            if (
+                not math.isfinite(e_ent)
+                or e_ent < 0.0
+                or not math.isfinite(e_dep)
+                or not math.isfinite(tof)
+            ):
+                continue
             if hit.species == ParticleSpecies.SE3 and cfg.reject_se3:
                 rejected_se3 += 1
                 continue
-            p_trans = self.transmission(hit.entry_energy_eV, hit.species)
+            p_trans = self.transmission(e_ent, hit.species)
             if p_trans <= 0.0:
                 rejected_energy += 1
             elif p_trans >= 1.0 or float(gen.random()) < p_trans:
@@ -330,8 +352,6 @@ class InLensDetector(DetectorBase):
 
         for hit in accepted_hits:
             ix, iy = int(hit.pixel_ix), int(hit.pixel_iy)
-            if not (0 <= ix < nx and 0 <= iy < ny):
-                continue
             n_out = self._sample_amplified_electrons(gen)
             n_hits_arr[iy, ix] += 1
             charge_C[iy, ix] += n_out * E_CHARGE_C

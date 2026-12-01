@@ -181,7 +181,10 @@ class SegmentedBSEDetector(DetectorBase):
         generates a mean of ``mu = (E_eff / W_Si) * CCE`` collected e-h pairs
         with Fano variance ``sigma^2 = F * mu`` (``W_Si = 3.6 eV``, ``F = 0.115``).
         """
-        e_eff = max(0.0, float(energy_eV) - self.dead_layer_threshold_eV)
+        e_val = float(energy_eV)
+        if not math.isfinite(e_val) or e_val < 0.0:
+            return 0.0
+        e_eff = max(0.0, e_val - self.dead_layer_threshold_eV)
         if e_eff <= 0.0:
             return 0.0
         cfg = self.config
@@ -203,17 +206,26 @@ class SegmentedBSEDetector(DetectorBase):
         cfg = self.config
         nx, ny = scan_config.nx, scan_config.ny
 
-        # Filter sub-threshold electrons stopped in the Si dead layer BEFORE dead-time
-        # so zero-signal SEs do not trigger the pulse dead-time window.
+        # Filter OOB pixels, non-finite hits, and sub-threshold electrons stopped in the Si dead layer
+        # BEFORE dead-time so invalid or zero-signal hits do not trigger the pulse dead-time window.
         dead_thresh = self.dead_layer_threshold_eV
         above_thresh_hits: list[DetectorSimHit] = []
         below_dead_layer = 0
         for hit in seg_hits:
-            e_in = (
-                float(hit.deposited_energy_eV)
-                if hit.deposited_energy_eV > 0.0
-                else float(hit.entry_energy_eV)
-            )
+            ix, iy = int(hit.pixel_ix), int(hit.pixel_iy)
+            if not (0 <= ix < nx and 0 <= iy < ny):
+                continue
+            e_ent = float(hit.entry_energy_eV)
+            e_dep = float(hit.deposited_energy_eV)
+            tof = float(hit.tof_ns)
+            if (
+                not math.isfinite(e_ent)
+                or e_ent < 0.0
+                or not math.isfinite(e_dep)
+                or not math.isfinite(tof)
+            ):
+                continue
+            e_in = e_dep if e_dep > 0.0 else e_ent
             if e_in <= dead_thresh:
                 below_dead_layer += 1
                 continue
@@ -231,8 +243,6 @@ class SegmentedBSEDetector(DetectorBase):
 
         for hit in accepted_hits:
             ix, iy = int(hit.pixel_ix), int(hit.pixel_iy)
-            if not (0 <= ix < nx and 0 <= iy < ny):
-                continue
             # Use deposited_energy_eV if positive, else entry_energy_eV
             e_in = (
                 float(hit.deposited_energy_eV)
@@ -463,7 +473,10 @@ class SegmentedBSEDetector(DetectorBase):
                     topo_x += v if q in (0, 3) else -v
                     # +Y hemisphere: Q0, Q1; -Y hemisphere: Q2, Q3
                     topo_y += v if q in (0, 1) else -v
-                elif n_q >= 2:
+                elif n_q == 2:
+                    # 2-segment split detector: A-B = Q0 - Q1
+                    topo_x += v if q == 0 else -v
+                elif n_q > 2:
                     # General azimuthally weighted topographic projection
                     phi_mid = (q + 0.5) * (2.0 * math.pi / n_q)
                     topo_x += math.cos(phi_mid) * v

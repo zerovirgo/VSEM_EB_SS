@@ -36,12 +36,16 @@ def se_yield_modulation(
       collection (``> 1.0``, bright PVC).
     - Extraction field ``e_field_V_nm > 0`` reduces the barrier via Schottky lowering.
     """
-    if work_function_eV <= 0.0:
-        raise ValueError(f"work_function_eV must be > 0, got {work_function_eV}")
+    if not math.isfinite(work_function_eV) or work_function_eV <= 0.0:
+        raise ValueError(f"work_function_eV must be finite and > 0, got {work_function_eV}")
 
     is_scalar = np.ndim(surface_potential_V) == 0 and np.ndim(e_field_V_nm) == 0
     phi_s = np.asarray(surface_potential_V, dtype=np.float64)
     e_ext = np.asarray(e_field_V_nm, dtype=np.float64)
+    if not np.all(np.isfinite(phi_s)):
+        raise ValueError("surface_potential_V must contain only finite values")
+    if not np.all(np.isfinite(e_ext)):
+        raise ValueError("e_field_V_nm must contain only finite values")
     phi_s, e_ext = np.broadcast_arrays(phi_s, e_ext)
 
     # Schottky barrier lowering in vacuum: delta_Phi = 0.5 * beta_PF(eps=1) * sqrt(max(E_ext, 0))
@@ -87,16 +91,26 @@ class CCVCModel:
         initial_buried_V: float = 0.0,
         initial_surface_V: float = 0.0,
     ) -> None:
-        if dielectric_eps_r <= 0.0:
-            raise ValueError(f"dielectric_eps_r must be > 0, got {dielectric_eps_r}")
-        if dielectric_thickness_nm <= 0.0:
-            raise ValueError(f"dielectric_thickness_nm must be > 0, got {dielectric_thickness_nm}")
-        if dielectric_sigma_S_m < 0.0:
-            raise ValueError(f"dielectric_sigma_S_m must be >= 0, got {dielectric_sigma_S_m}")
-        if surface_capacitance_F < 0.0:
-            raise ValueError(f"surface_capacitance_F must be >= 0, got {surface_capacitance_F}")
-        if area_nm2 <= 0.0:
-            raise ValueError(f"area_nm2 must be > 0, got {area_nm2}")
+        if not math.isfinite(dielectric_eps_r) or dielectric_eps_r <= 0.0:
+            raise ValueError(f"dielectric_eps_r must be finite and > 0, got {dielectric_eps_r}")
+        if not math.isfinite(dielectric_thickness_nm) or dielectric_thickness_nm <= 0.0:
+            raise ValueError(
+                f"dielectric_thickness_nm must be finite and > 0, got {dielectric_thickness_nm}"
+            )
+        if not math.isfinite(dielectric_sigma_S_m) or dielectric_sigma_S_m < 0.0:
+            raise ValueError(
+                f"dielectric_sigma_S_m must be finite and >= 0, got {dielectric_sigma_S_m}"
+            )
+        if not math.isfinite(surface_capacitance_F) or surface_capacitance_F < 0.0:
+            raise ValueError(
+                f"surface_capacitance_F must be finite and >= 0, got {surface_capacitance_F}"
+            )
+        if not math.isfinite(area_nm2) or area_nm2 <= 0.0:
+            raise ValueError(f"area_nm2 must be finite and > 0, got {area_nm2}")
+        if not math.isfinite(initial_buried_V):
+            raise ValueError(f"initial_buried_V must be finite, got {initial_buried_V}")
+        if not math.isfinite(initial_surface_V):
+            raise ValueError(f"initial_surface_V must be finite, got {initial_surface_V}")
 
         self.dielectric_eps_r = float(dielectric_eps_r)
         self.dielectric_thickness_nm = float(dielectric_thickness_nm)
@@ -133,8 +147,13 @@ class CCVCModel:
         time_ns: float | np.ndarray,
     ) -> float | np.ndarray:
         """Analytical transient surface potential induced by a step ``delta_V_buried_V`` at ``t = 0``."""
+        if not math.isfinite(delta_V_buried_V):
+            raise ValueError(f"delta_V_buried_V must be finite, got {delta_V_buried_V}")
         is_scalar = np.ndim(time_ns) == 0
-        t = np.maximum(np.asarray(time_ns, dtype=np.float64), 0.0)
+        t_raw = np.asarray(time_ns, dtype=np.float64)
+        if not np.all(np.isfinite(t_raw)):
+            raise ValueError("time_ns must contain only finite values")
+        t = np.maximum(t_raw, 0.0)
         v0 = self.coupling_ratio * float(delta_V_buried_V)
         tau = self.tau_rc_ns
         if math.isfinite(tau) and tau > 0.0:
@@ -147,8 +166,10 @@ class CCVCModel:
 
     def advance(self, dt_ns: float, buried_voltage_V: float) -> float:
         """Advance CCVC state by ``dt_ns`` under new buried conductor voltage ``buried_voltage_V``."""
-        if dt_ns < 0.0:
-            raise ValueError(f"dt_ns must be >= 0, got {dt_ns}")
+        if not math.isfinite(dt_ns) or dt_ns < 0.0:
+            raise ValueError(f"dt_ns must be finite and >= 0, got {dt_ns}")
+        if not math.isfinite(buried_voltage_V):
+            raise ValueError(f"buried_voltage_V must be finite, got {buried_voltage_V}")
         dv_buried = float(buried_voltage_V) - self.buried_voltage_V
         self.buried_voltage_V = float(buried_voltage_V)
         self.surface_potential_V += self.coupling_ratio * dv_buried
@@ -162,8 +183,8 @@ class VoltageContrastModel:
     """Analytical PVC, AVC, and transient CCVC voltage-contrast helper model."""
 
     def __init__(self, work_function_eV: float = 4.5) -> None:
-        if work_function_eV <= 0.0:
-            raise ValueError(f"work_function_eV must be > 0, got {work_function_eV}")
+        if not math.isfinite(work_function_eV) or work_function_eV <= 0.0:
+            raise ValueError(f"work_function_eV must be finite and > 0, got {work_function_eV}")
         self.work_function_eV = float(work_function_eV)
 
     def se_escape_fraction(
@@ -180,7 +201,10 @@ class VoltageContrastModel:
 
     def avc_energy_shift_eV(self, bias_V: float) -> float:
         """Active Voltage Contrast (AVC) SE kinetic energy shift (``-e * V_bias`` in eV)."""
-        return -float(bias_V)
+        b_val = float(bias_V)
+        if not math.isfinite(b_val):
+            raise ValueError(f"bias_V must be finite, got {bias_V}")
+        return -b_val
 
     def ccvc_transient_voltage_V(
         self,
@@ -190,13 +214,21 @@ class VoltageContrastModel:
         R_leak_ohm: float = math.inf,
     ) -> float:
         """Transient Capacitive Coupling Voltage Contrast (CCVC) node voltage change (V)."""
+        q_val = float(injected_charge_C)
         c_val = float(capacitance_F)
-        if c_val <= 0.0:
-            raise ValueError(f"capacitance_F must be > 0, got {capacitance_F}")
-        t_s = max(float(dwell_ns), 0.0) * 1.0e-9
-        dv0 = float(injected_charge_C) / c_val
+        d_val = float(dwell_ns)
         r_val = float(R_leak_ohm)
-        if not math.isfinite(r_val) or r_val <= 0.0 or t_s == 0.0:
+        if not math.isfinite(q_val):
+            raise ValueError(f"injected_charge_C must be finite, got {injected_charge_C}")
+        if not math.isfinite(c_val) or c_val <= 0.0:
+            raise ValueError(f"capacitance_F must be finite and > 0, got {capacitance_F}")
+        if not math.isfinite(d_val) or d_val < 0.0:
+            raise ValueError(f"dwell_ns must be finite and >= 0, got {dwell_ns}")
+        if math.isnan(r_val) or r_val < 0.0:
+            raise ValueError(f"R_leak_ohm must be non-negative (or +inf), got {R_leak_ohm}")
+        t_s = d_val * 1.0e-9
+        dv0 = q_val / c_val
+        if not math.isfinite(r_val) or r_val == 0.0 or t_s == 0.0:
             return dv0
         tau_s = r_val * c_val
         x = t_s / tau_s
@@ -432,6 +464,38 @@ def _collect_floating_node_bboxes(
     return bboxes
 
 
+def _collect_non_charging_node_bboxes(
+    compiled: CompiledGeometry,
+    floating_dofs: Mapping[int, int],
+) -> list[tuple[int, np.ndarray, np.ndarray]]:
+    """Collect world AABBs for non-world nodes that are not charging solids or registered floating DOFs.
+
+    Covers grounded conductors, non-charging insulators, and vacuum child volumes (e.g. trenches,
+    vias, holes) so ``deposit_charge`` triggers authoritative ``locate_point(p)`` whenever a stop
+    lies inside their AABB, preventing sub-voxel leakage into adjacent charging dielectrics.
+    """
+    bboxes: list[tuple[int, np.ndarray, np.ndarray]] = []
+    for nid in range(1, compiled.n_geo_nodes):
+        if nid in floating_dofs:
+            continue
+        mid = int(compiled.node_medium_id[nid])
+        med = compiled.medium_map.get(mid)
+        is_charging_solid = (
+            med is not None
+            and med.material.category != MaterialCategory.VACUUM
+            and med.material.category != MaterialCategory.METAL
+            and bool(med.charging_enabled)
+            and not bool(compiled.node_is_floating[nid])
+        )
+        if is_charging_solid:
+            continue
+        bmin = np.asarray(compiled.node_bbox_min[nid], dtype=np.float64)
+        bmax = np.asarray(compiled.node_bbox_max[nid], dtype=np.float64)
+        if np.all(np.isfinite(bmin)) and np.all(np.isfinite(bmax)) and np.all(bmax > bmin):
+            bboxes.append((int(nid), bmin.copy(), bmax.copy()))
+    return bboxes
+
+
 class ChargingSolver:
     """Unified 3D dynamic charging, PVC/AVC, and EM-field coupling solver."""
 
@@ -526,7 +590,50 @@ class ChargingSolver:
         self._non_charging_mask: np.ndarray = np.zeros(grid.shape, dtype=bool)
         self._subvoxel_floating_nodes: list[tuple[int, np.ndarray, np.ndarray]] = []
         self._floating_node_bboxes: list[tuple[int, np.ndarray, np.ndarray]] = []
+        self._dirichlet_subvoxel_bboxes: list[tuple[int, np.ndarray, np.ndarray]] = []
+        self._surface_straddle_mask: np.ndarray = np.zeros(grid.shape, dtype=bool)
         self._navigator: Navigator | None = None
+
+    @staticmethod
+    def _compute_surface_straddle_mask(
+        is_vacuum: np.ndarray,
+        dirichlet_mask: np.ndarray,
+        non_charging_mask: np.ndarray,
+        floating_id_grid: np.ndarray,
+    ) -> np.ndarray:
+        """Identify charging-solid voxels adjacent to vacuum or on outer domain boundaries."""
+        vac_adj = np.zeros_like(is_vacuum, dtype=bool)
+        if is_vacuum.shape[0] > 1:
+            vac_adj[1:, :, :] |= is_vacuum[:-1, :, :]
+            vac_adj[:-1, :, :] |= is_vacuum[1:, :, :]
+        if is_vacuum.shape[1] > 1:
+            vac_adj[:, 1:, :] |= is_vacuum[:, :-1, :]
+            vac_adj[:, :-1, :] |= is_vacuum[:, 1:, :]
+        if is_vacuum.shape[2] > 1:
+            vac_adj[:, :, 1:] |= is_vacuum[:, :, :-1]
+            vac_adj[:, :, :-1] |= is_vacuum[:, :, 1:]
+        if is_vacuum.size > 0:
+            vac_adj[0, :, :] = True
+            vac_adj[-1, :, :] = True
+            vac_adj[:, 0, :] = True
+            vac_adj[:, -1, :] = True
+            vac_adj[:, :, 0] = True
+            vac_adj[:, :, -1] = True
+        return (
+            (~is_vacuum)
+            & (~dirichlet_mask)
+            & (~non_charging_mask)
+            & (floating_id_grid == 0)
+            & vac_adj
+        )
+
+    def _refresh_surface_straddle_mask(self) -> None:
+        self._surface_straddle_mask = self._compute_surface_straddle_mask(
+            self.transport_model._is_vacuum,
+            self.poisson_solver.dirichlet_mask,
+            self._non_charging_mask,
+            self.poisson_solver.floating_id_grid,
+        )
 
     def set_permittivity(self, eps_r: ArrayLike) -> None:
         """Update the 3D relative permittivity grid and refresh dielectric cell flags."""
@@ -541,12 +648,13 @@ class ChargingSolver:
             mid_grid = np.where(arr > 1.0, 1, 0).astype(np.int32)
             self.transport_model.material_id_grid = mid_grid
             self.transport_model._refresh_material_properties()
+            self._refresh_surface_straddle_mask()
 
     def add_floating_conductor(
         self,
         mask: ArrayLike,
         conductor_id: int | None = None,
-        capacitance_F: float = 0.0,
+        capacitance_F: float | None = 0.0,
         ref_V: float = 0.0,
     ) -> int:
         """Register a boolean mask as an equipotential floating conductor DOF."""
@@ -555,6 +663,16 @@ class ChargingSolver:
             raise ValueError(f"mask shape {mask_b.shape} != grid.shape {self.grid.shape}")
         if not np.any(mask_b):
             raise ValueError("Floating conductor mask must contain at least one True cell")
+        c_val = 0.0
+        if capacitance_F is not None:
+            c_val = float(capacitance_F)
+            if not math.isfinite(c_val) or c_val < 0.0:
+                raise ValueError(
+                    f"capacitance_F must be finite and >= 0, got {capacitance_F}"
+                )
+        ref_val = float(ref_V)
+        if not math.isfinite(ref_val):
+            raise ValueError(f"ref_V must be finite, got {ref_V}")
         if conductor_id is None:
             existing_ids = [
                 0,
@@ -568,13 +686,14 @@ class ChargingSolver:
                 raise ValueError(f"Floating conductor_id must be > 0, got {fid}")
 
         self.poisson_solver.floating_id_grid[mask_b] = fid
-        if capacitance_F > 0.0:
-            self.poisson_solver.floating_capacitance_F[fid] = float(capacitance_F)
-        if ref_V != 0.0:
-            self.poisson_solver.floating_ref_V[fid] = float(ref_V)
+        if c_val > 0.0:
+            self.poisson_solver.floating_capacitance_F[fid] = c_val
+        if ref_val != 0.0:
+            self.poisson_solver.floating_ref_V[fid] = ref_val
         self.poisson_solver._build_dof_map()
         self.floating_charges_e.setdefault(fid, 0.0)
         self._conductor_masks[fid] = mask_b.copy()
+        self._refresh_surface_straddle_mask()
         return fid
 
     def sync_from_geometry(
@@ -686,6 +805,10 @@ class ChargingSolver:
         self._floating_node_bboxes = _collect_floating_node_bboxes(
             compiled, self.poisson_solver._floating_id_to_dof
         )
+        self._dirichlet_subvoxel_bboxes = _collect_non_charging_node_bboxes(
+            compiled, self.poisson_solver._floating_id_to_dof
+        )
+        self._refresh_surface_straddle_mask()
         self._navigator = navigator
         self._standalone_mode = False
 
@@ -830,6 +953,10 @@ class ChargingSolver:
         solver._floating_node_bboxes = _collect_floating_node_bboxes(
             compiled, poisson._floating_id_to_dof
         )
+        solver._dirichlet_subvoxel_bboxes = _collect_non_charging_node_bboxes(
+            compiled, poisson._floating_id_to_dof
+        )
+        solver._refresh_surface_straddle_mask()
         solver._navigator = nav
         return solver
 
@@ -840,7 +967,7 @@ class ChargingSolver:
         iz: int,
         pos: np.ndarray,
     ) -> tuple[int, int, int] | None:
-        """Map a boundary-straddling voxel to the nearest eligible charging-solid face neighbor."""
+        """Map a boundary-straddling voxel to the nearest eligible charging-solid neighbor (6-face, then 20-edge/corner)."""
         is_vac = self.transport_model._is_vacuum
         dirichlet_mask = self.poisson_solver.dirichlet_mask
         non_charging_mask = self._non_charging_mask
@@ -848,34 +975,50 @@ class ChargingSolver:
         nx, ny, nz = self.grid.shape
         orig = self.grid.origin_nm
         sp = self.grid.spacing_nm
-        best_idx: tuple[int, int, int] | None = None
-        best_d2 = math.inf
-        for dix, diy, diz in (
+
+        def _search(offsets: tuple[tuple[int, int, int], ...]) -> tuple[int, int, int] | None:
+            best_idx: tuple[int, int, int] | None = None
+            best_d2 = math.inf
+            for dix, diy, diz in offsets:
+                jx, jy, jz = ix + dix, iy + diy, iz + diz
+                if (
+                    0 <= jx < nx
+                    and 0 <= jy < ny
+                    and 0 <= jz < nz
+                    and not is_vac[jx, jy, jz]
+                    and not dirichlet_mask[jx, jy, jz]
+                    and not non_charging_mask[jx, jy, jz]
+                    and int(floating_id_grid[jx, jy, jz]) == 0
+                ):
+                    dx = pos[0] - (orig[0] + jx * sp[0])
+                    dy = pos[1] - (orig[1] + jy * sp[1])
+                    dz = pos[2] - (orig[2] + jz * sp[2])
+                    d2 = dx * dx + dy * dy + dz * dz
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_idx = (jx, jy, jz)
+            return best_idx
+
+        face_offsets = (
             (0, 0, -1),
             (0, 0, 1),
             (-1, 0, 0),
             (1, 0, 0),
             (0, -1, 0),
             (0, 1, 0),
-        ):
-            jx, jy, jz = ix + dix, iy + diy, iz + diz
-            if (
-                0 <= jx < nx
-                and 0 <= jy < ny
-                and 0 <= jz < nz
-                and not is_vac[jx, jy, jz]
-                and not dirichlet_mask[jx, jy, jz]
-                and not non_charging_mask[jx, jy, jz]
-                and int(floating_id_grid[jx, jy, jz]) == 0
-            ):
-                dx = pos[0] - (orig[0] + jx * sp[0])
-                dy = pos[1] - (orig[1] + jy * sp[1])
-                dz = pos[2] - (orig[2] + jz * sp[2])
-                d2 = dx * dx + dy * dy + dz * dz
-                if d2 < best_d2:
-                    best_d2 = d2
-                    best_idx = (jx, jy, jz)
-        return best_idx
+        )
+        found = _search(face_offsets)
+        if found is not None:
+            return found
+
+        diag_offsets = tuple(
+            (dix, diy, diz)
+            for dix in (-1, 0, 1)
+            for diy in (-1, 0, 1)
+            for diz in (-1, 0, 1)
+            if abs(dix) + abs(diy) + abs(diz) >= 2
+        )
+        return _search(diag_offsets)
 
     def deposit_charge(
         self,
@@ -901,8 +1044,17 @@ class ChargingSolver:
         else:
             raise ValueError(f"pos_nm must have shape (3,) or (N, 3), got {pts.shape}")
 
+        if not np.all(np.isfinite(pts_b)):
+            raise ValueError("pos_nm must contain only finite values")
+        if not np.all(np.isfinite(q_b)):
+            raise ValueError("charge_e must contain only finite values")
+        if not np.all(np.isfinite(e_b)):
+            raise ValueError("energy_dep_eV must contain only finite values")
+
         navigator = self._navigator
         floating_bboxes = self._floating_node_bboxes
+        dirichlet_bboxes = self._dirichlet_subvoxel_bboxes
+        surface_straddle_mask = self._surface_straddle_mask
         floating_dofs = self.poisson_solver._floating_id_to_dof
         dirichlet_mask = self.poisson_solver.dirichlet_mask
         non_charging_mask = self._non_charging_mask
@@ -921,15 +1073,24 @@ class ChargingSolver:
             e_val = float(e_b[i])
 
             if navigator is not None and compiled is not None:
-                in_flt_bbox = False
+                in_subvoxel_bbox = False
                 for _, fbmin, fbmax in floating_bboxes:
                     if (
                         fbmin[0] <= p[0] <= fbmax[0]
                         and fbmin[1] <= p[1] <= fbmax[1]
                         and fbmin[2] <= p[2] <= fbmax[2]
                     ):
-                        in_flt_bbox = True
+                        in_subvoxel_bbox = True
                         break
+                if not in_subvoxel_bbox and dirichlet_bboxes:
+                    for _, dbmin, dbmax in dirichlet_bboxes:
+                        if (
+                            dbmin[0] <= p[0] <= dbmax[0]
+                            and dbmin[1] <= p[1] <= dbmax[1]
+                            and dbmin[2] <= p[2] <= dbmax[2]
+                        ):
+                            in_subvoxel_bbox = True
+                            break
 
                 is_dir = bool(dirichlet_mask[ix, iy, iz])
                 fid = int(floating_id_grid[ix, iy, iz])
@@ -939,8 +1100,14 @@ class ChargingSolver:
                     and bool(compiled.node_is_floating[fid])
                 )
                 is_vac_non_dir = bool(is_vacuum[ix, iy, iz]) and not is_dir
+                is_surface_straddle = bool(surface_straddle_mask[ix, iy, iz])
 
-                if in_flt_bbox or (fid_is_geo_floating and not is_dir) or is_vac_non_dir:
+                if (
+                    in_subvoxel_bbox
+                    or (fid_is_geo_floating and not is_dir)
+                    or is_vac_non_dir
+                    or is_surface_straddle
+                ):
                     loc_nid, loc_mid = navigator.locate_point(p)
                     if loc_nid < 0 or loc_nid >= compiled.n_geo_nodes:
                         continue
@@ -1021,6 +1188,9 @@ class ChargingSolver:
         voltage_V: float,
     ) -> None:
         """Active Voltage Contrast (AVC): set fixed Dirichlet bias on a conductor by ID or name."""
+        v_val = float(voltage_V)
+        if not math.isfinite(v_val):
+            raise ValueError(f"voltage_V must be finite, got {voltage_V}")
         if isinstance(conductor_id, str):
             if conductor_id not in self._conductor_id_by_name:
                 raise KeyError(
@@ -1033,15 +1203,23 @@ class ChargingSolver:
         if cid not in self._conductor_masks:
             raise KeyError(f"Unknown conductor ID {cid}. Known: {sorted(self._conductor_masks.keys())}")
         mask = self._conductor_masks[cid]
-        self.poisson_solver.set_dirichlet_values(mask, float(voltage_V))
+        self.poisson_solver.set_dirichlet_values(mask, v_val)
         if self._floating_node_bboxes:
-            self._floating_node_bboxes = [
-                entry for entry in self._floating_node_bboxes if entry[0] != cid
-            ]
+            kept: list[tuple[int, np.ndarray, np.ndarray]] = []
+            existing_dir_cids = {entry[0] for entry in self._dirichlet_subvoxel_bboxes}
+            for entry in self._floating_node_bboxes:
+                if entry[0] == cid:
+                    if cid not in existing_dir_cids:
+                        self._dirichlet_subvoxel_bboxes.append(entry)
+                        existing_dir_cids.add(cid)
+                else:
+                    kept.append(entry)
+            self._floating_node_bboxes = kept
         if self._subvoxel_floating_nodes:
             self._subvoxel_floating_nodes = [
                 entry for entry in self._subvoxel_floating_nodes if entry[0] != cid
             ]
+        self._refresh_surface_straddle_mask()
 
     def surface_potential_map_V(self, z_surface_nm: float = 0.0) -> np.ndarray:
         """Return 2D ``[nx, ny]`` surface potential map (V) at ``z = z_surface_nm``."""

@@ -76,15 +76,15 @@ AVOGADRO: float = N_A
 
 def energy_to_gamma(energy_eV: float) -> float:
     """Return relativistic Lorentz factor gamma = 1 + E / (m_e c^2)."""
-    if energy_eV < 0.0:
-        raise ValueError(f"Kinetic energy must be non-negative, got {energy_eV}")
+    if not math.isfinite(energy_eV) or energy_eV < 0.0:
+        raise ValueError(f"Kinetic energy must be finite and non-negative, got {energy_eV}")
     return 1.0 + energy_eV / M_E_EV_C2
 
 
 def energy_to_beta(energy_eV: float) -> float:
     """Return relativistic velocity ratio beta = v/c = sqrt(1 - 1/gamma^2)."""
-    if energy_eV < 0.0:
-        raise ValueError(f"Kinetic energy must be non-negative, got {energy_eV}")
+    if not math.isfinite(energy_eV) or energy_eV < 0.0:
+        raise ValueError(f"Kinetic energy must be finite and non-negative, got {energy_eV}")
     if energy_eV == 0.0:
         return 0.0
     gamma = energy_to_gamma(energy_eV)
@@ -100,8 +100,8 @@ def energy_to_speed_nm_ns(energy_eV: float) -> float:
 
 def speed_nm_ns_to_energy_eV(speed_nm_ns: float) -> float:
     """Convert relativistic speed (nm/ns) to electron kinetic energy (eV)."""
-    if speed_nm_ns < 0.0 or speed_nm_ns >= C_NM_NS:
-        raise ValueError(f"Speed must be in [0, c), got {speed_nm_ns} nm/ns")
+    if not math.isfinite(speed_nm_ns) or speed_nm_ns < 0.0 or speed_nm_ns >= C_NM_NS:
+        raise ValueError(f"Speed must be finite and in [0, c), got {speed_nm_ns} nm/ns")
     if speed_nm_ns == 0.0:
         return 0.0
     beta = speed_nm_ns / C_NM_NS
@@ -113,39 +113,39 @@ def speed_nm_ns_to_energy_eV(speed_nm_ns: float) -> float:
 
 def de_broglie_wavelength_nm(energy_eV: float) -> float:
     """Return relativistic electron de Broglie wavelength in nm."""
-    if energy_eV <= 0.0:
-        raise ValueError(f"Kinetic energy must be positive, got {energy_eV}")
+    if not math.isfinite(energy_eV) or energy_eV <= 0.0:
+        raise ValueError(f"Kinetic energy must be finite and positive, got {energy_eV}")
     hc_eV_nm = 2.0 * math.pi * HBAR_C_EV_NM
     return hc_eV_nm / math.sqrt(energy_eV * (energy_eV + 2.0 * M_E_EV_C2))
 
 
 def electrons_per_pixel(beam_current_pA: float, dwell_time_ns: float) -> float:
     """Return mean primary electrons per pixel for beam current (pA) and dwell time (ns)."""
-    if beam_current_pA < 0.0:
-        raise ValueError(f"Beam current must be non-negative, got {beam_current_pA}")
-    if dwell_time_ns < 0.0:
-        raise ValueError(f"Dwell time must be non-negative, got {dwell_time_ns}")
+    if not math.isfinite(beam_current_pA) or beam_current_pA < 0.0:
+        raise ValueError(f"Beam current must be finite and non-negative, got {beam_current_pA}")
+    if not math.isfinite(dwell_time_ns) or dwell_time_ns < 0.0:
+        raise ValueError(f"Dwell time must be finite and non-negative, got {dwell_time_ns}")
     return beam_current_pA * dwell_time_ns * E_PER_PA_NS
 
 
 def scan_rate_MHz_to_dwell_ns(scan_rate_MHz: float) -> float:
     """Convert pixel scan rate (MHz) to pixel dwell time (ns)."""
-    if scan_rate_MHz <= 0.0:
-        raise ValueError(f"Scan rate must be positive, got {scan_rate_MHz}")
+    if not math.isfinite(scan_rate_MHz) or scan_rate_MHz <= 0.0:
+        raise ValueError(f"Scan rate must be finite and positive, got {scan_rate_MHz}")
     return 1000.0 / scan_rate_MHz
 
 
 def dwell_ns_to_scan_rate_MHz(dwell_time_ns: float) -> float:
     """Convert pixel dwell time (ns) to pixel scan rate (MHz)."""
-    if dwell_time_ns <= 0.0:
-        raise ValueError(f"Dwell time must be positive, got {dwell_time_ns}")
+    if not math.isfinite(dwell_time_ns) or dwell_time_ns <= 0.0:
+        raise ValueError(f"Dwell time must be finite and positive, got {dwell_time_ns}")
     return 1000.0 / dwell_time_ns
 
 
 def atomic_number_density_nm3(density_g_cm3: float, molar_mass_g_mol: float) -> float:
     """Return atomic/molecular number density in nm^-3 from density (g/cm^3) and molar mass (g/mol)."""
-    if density_g_cm3 < 0.0:
-        raise ValueError(f"Density must be non-negative, got {density_g_cm3}")
-    if molar_mass_g_mol <= 0.0:
-        raise ValueError(f"Molar mass must be positive, got {molar_mass_g_mol}")
+    if not math.isfinite(density_g_cm3) or density_g_cm3 < 0.0:
+        raise ValueError(f"Density must be finite and non-negative, got {density_g_cm3}")
+    if not math.isfinite(molar_mass_g_mol) or molar_mass_g_mol <= 0.0:
+        raise ValueError(f"Molar mass must be finite and positive, got {molar_mass_g_mol}")
     return (density_g_cm3 * N_A / molar_mass_g_mol) * 1.0e-21

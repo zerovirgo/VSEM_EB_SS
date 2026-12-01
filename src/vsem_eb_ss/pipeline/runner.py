@@ -15,6 +15,7 @@ re-running Monte Carlo transport.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -99,10 +100,16 @@ class PipelineConfig:
                 self.beam_energy_eV = float(b_cfg.energy_eV)
             if hasattr(b_cfg, "emission_z_nm") and self.beam_z_nm == 500.0:
                 self.beam_z_nm = float(b_cfg.emission_z_nm)
-        if self.beam_energy_eV <= 0.0:
-            raise ValueError(f"beam_energy_eV must be positive, got {self.beam_energy_eV}")
-        if self.temperature_K <= 0.0:
-            raise ValueError(f"temperature_K must be positive, got {self.temperature_K}")
+        if not math.isfinite(self.beam_energy_eV) or self.beam_energy_eV <= 0.0:
+            raise ValueError(
+                f"beam_energy_eV must be finite and positive, got {self.beam_energy_eV}"
+            )
+        if not math.isfinite(self.beam_z_nm):
+            raise ValueError(f"beam_z_nm must be finite, got {self.beam_z_nm}")
+        if not math.isfinite(self.temperature_K) or self.temperature_K <= 0.0:
+            raise ValueError(
+                f"temperature_K must be finite and positive, got {self.temperature_K}"
+            )
 
 
 @dataclass

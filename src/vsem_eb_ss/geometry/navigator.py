@@ -677,7 +677,7 @@ def bvh_ray_intersect_single(
                 t = _ray_triangle_intersect(
                     ox, oy, oz, dx, dy, dz, tri_v0[i], tri_v1[i], tri_v2[i], t_min, best_t
                 )
-                if t >= 0.0 and t < best_t:
+                if t >= 0.0 and (t < best_t or (best_tri < 0 and t == best_t)):
                     best_t = t
                     best_tri = i
         else:

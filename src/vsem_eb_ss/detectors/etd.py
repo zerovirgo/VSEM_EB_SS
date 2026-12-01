@@ -213,16 +213,19 @@ class EverhartThornleyDetector(DetectorBase):
         - For positive grid bias (``grid_bias_V >= 0``), low-energy SEs are
           attracted with efficiency rising monotonically toward 1.0.
         """
+        e_val = float(energy_eV)
+        if not math.isfinite(e_val) or e_val < 0.0:
+            return 0.0
         vg = self.config.grid_bias_V
-        is_se = (species in _SE_SPECIES) or (energy_eV <= SE_ENERGY_CUTOFF_EV)
+        is_se = (species in _SE_SPECIES) or (e_val <= SE_ENERGY_CUTOFF_EV)
 
         if vg < 0.0:
             barrier = abs(vg)
-            if energy_eV <= barrier:
+            if e_val <= barrier:
                 return 0.0
             base_eff = self.config.se_zero_bias_efficiency if is_se else 1.0
             # Above barrier, transmission rises smoothly toward base_eff as V_g -> 0^-
-            return float(base_eff * max(0.0, min(1.0, 1.0 - barrier / energy_eV)))
+            return float(base_eff * max(0.0, min(1.0, 1.0 - barrier / e_val)))
 
         if is_se:
             eta0 = self.config.se_zero_bias_efficiency
@@ -238,7 +241,7 @@ class EverhartThornleyDetector(DetectorBase):
         rng: np.random.Generator,
     ) -> float:
         """Sample total PMT anode electrons for a single collected electron hit."""
-        if effective_energy_eV <= 0.0:
+        if not math.isfinite(effective_energy_eV) or effective_energy_eV <= 0.0:
             return 0.0
         cfg = self.config
         mean_pe = (
@@ -247,7 +250,7 @@ class EverhartThornleyDetector(DetectorBase):
             * cfg.light_pipe_efficiency
             * cfg.photocathode_qe
         )
-        if mean_pe <= 0.0:
+        if not math.isfinite(mean_pe) or mean_pe <= 0.0:
             return 0.0
 
         n_pe = int(rng.poisson(mean_pe))
@@ -282,16 +285,29 @@ class EverhartThornleyDetector(DetectorBase):
         al_thresh = cfg.effective_al_threshold_eV
         v_post = cfg.post_accel_V
 
-        # 1. Faraday cage grid bias & Al dead-layer threshold filtering (before dead time)
+        # 1. Pixel bounds, finite validation, Faraday cage grid bias & Al dead-layer filtering (before dead time)
         collected_hits: list[DetectorSimHit] = []
         rejected_by_grid = 0
         below_al_threshold = 0
         for hit in det_hits:
-            p_coll = self.grid_collection_probability(hit.entry_energy_eV, hit.species)
+            ix, iy = int(hit.pixel_ix), int(hit.pixel_iy)
+            if not (0 <= ix < nx and 0 <= iy < ny):
+                continue
+            e_ent = float(hit.entry_energy_eV)
+            e_dep = float(hit.deposited_energy_eV)
+            tof = float(hit.tof_ns)
+            if (
+                not math.isfinite(e_ent)
+                or e_ent < 0.0
+                or not math.isfinite(e_dep)
+                or not math.isfinite(tof)
+            ):
+                continue
+            p_coll = self.grid_collection_probability(e_ent, hit.species)
             if p_coll <= 0.0 or (p_coll < 1.0 and float(gen.random()) >= p_coll):
                 rejected_by_grid += 1
                 continue
-            e_acc = max(0.0, float(hit.entry_energy_eV) + v_post)
+            e_acc = max(0.0, e_ent + v_post)
             if e_acc <= al_thresh:
                 below_al_threshold += 1
                 continue
@@ -311,8 +327,6 @@ class EverhartThornleyDetector(DetectorBase):
 
         for hit in accepted_hits:
             ix, iy = int(hit.pixel_ix), int(hit.pixel_iy)
-            if not (0 <= ix < nx and 0 <= iy < ny):
-                continue
             e_acc = max(0.0, float(hit.entry_energy_eV) + v_post)
             e_eff = max(0.0, e_acc - al_thresh)
             n_anode = self._sample_pmt_anode_electrons(e_eff, gen)

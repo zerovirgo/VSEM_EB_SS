@@ -5,6 +5,7 @@ Matches the Interface Contracts defined in PROJECT.md verbatim.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum, IntFlag
 from typing import Any
@@ -14,6 +15,30 @@ import numpy as np
 from vsem_eb_ss.core.constants import dwell_ns_to_scan_rate_MHz, electrons_per_pixel
 
 SCHEMA_VERSION: str = "1.0.0"
+
+
+class _DefaultOrigin(tuple):
+    """Tuple subclass marking a defaulted ScanConfig.origin_nm across dataclasses.replace()."""
+
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        ival = int(value)
+    elif isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if not math.isfinite(fval) or not fval.is_integer():
+            raise ValueError(f"{name} must be a finite integer >= 1, got {value!r}")
+        ival = int(fval)
+    else:
+        try:
+            ival = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a finite integer >= 1, got {value!r}") from exc
+    if ival < 1:
+        raise ValueError(f"{name} must be >= 1, got {value!r}")
+    return ival
 
 
 class ParticleSpecies(IntEnum):
@@ -102,34 +127,88 @@ class ScanConfig:
     interlace_stride: int = 2
     origin_nm: tuple[float, float] | None = None
     seed: int = 42
-    frame_count: int | None = field(default=None, repr=False, compare=False)
     _origin_defaulted: bool = field(default=False, init=False, repr=False, compare=False)
 
+    def __init__(
+        self,
+        nx: int,
+        ny: int,
+        pixel_size_nm: float,
+        dwell_time_ns: float,
+        beam_current_pA: float = 100.0,
+        pattern: ScanPattern = ScanPattern.RASTER,
+        n_frames: int = 1,
+        flyback_time_ns: float = 0.0,
+        interlace_stride: int = 2,
+        origin_nm: tuple[float, float] | None = None,
+        seed: int = 42,
+        frame_count: int | None = None,
+    ) -> None:
+        self.nx = nx
+        self.ny = ny
+        self.pixel_size_nm = pixel_size_nm
+        self.dwell_time_ns = dwell_time_ns
+        self.beam_current_pA = beam_current_pA
+        self.pattern = pattern
+        self.n_frames = (
+            _validate_positive_int(frame_count, "frame_count")
+            if frame_count is not None
+            else n_frames
+        )
+        self.flyback_time_ns = flyback_time_ns
+        self.interlace_stride = interlace_stride
+        self.origin_nm = origin_nm
+        self.seed = seed
+        self._origin_defaulted = False
+        self.__post_init__()
+
     def __post_init__(self) -> None:
-        if self.frame_count is not None:
-            self.n_frames = int(self.frame_count)
         if self.nx <= 0 or self.ny <= 0:
             raise ValueError(f"nx and ny must be positive, got ({self.nx}, {self.ny})")
-        if self.pixel_size_nm <= 0.0:
-            raise ValueError(f"pixel_size_nm must be positive, got {self.pixel_size_nm}")
-        if self.dwell_time_ns <= 0.0:
-            raise ValueError(f"dwell_time_ns must be positive, got {self.dwell_time_ns}")
-        if self.beam_current_pA <= 0.0:
-            raise ValueError(f"beam_current_pA must be positive, got {self.beam_current_pA}")
-        if self.n_frames < 1:
-            raise ValueError(f"n_frames must be >= 1, got {self.n_frames}")
-        if self.flyback_time_ns < 0.0:
-            raise ValueError(f"flyback_time_ns must be >= 0, got {self.flyback_time_ns}")
+        if not math.isfinite(self.pixel_size_nm) or self.pixel_size_nm <= 0.0:
+            raise ValueError(
+                f"pixel_size_nm must be finite and positive, got {self.pixel_size_nm}"
+            )
+        if not math.isfinite(self.dwell_time_ns) or self.dwell_time_ns <= 0.0:
+            raise ValueError(
+                f"dwell_time_ns must be finite and positive, got {self.dwell_time_ns}"
+            )
+        if not math.isfinite(self.beam_current_pA) or self.beam_current_pA <= 0.0:
+            raise ValueError(
+                f"beam_current_pA must be finite and positive, got {self.beam_current_pA}"
+            )
+        self.n_frames = _validate_positive_int(self.n_frames, "n_frames")
+        if not math.isfinite(self.flyback_time_ns) or self.flyback_time_ns < 0.0:
+            raise ValueError(
+                f"flyback_time_ns must be finite and >= 0, got {self.flyback_time_ns}"
+            )
         if self.interlace_stride < 1:
             raise ValueError(f"interlace_stride must be >= 1, got {self.interlace_stride}")
         self.pattern = ScanPattern(self.pattern)
         if self.origin_nm is None:
-            self.origin_nm = (0.0, 0.0)
+            self.origin_nm = _DefaultOrigin((0.0, 0.0))
             self._origin_defaulted = True
         else:
-            self.origin_nm = (float(self.origin_nm[0]), float(self.origin_nm[1]))
-            self._origin_defaulted = False
-        self.frame_count = self.n_frames
+            if len(self.origin_nm) != 2:
+                raise ValueError(f"origin_nm must have length 2, got {self.origin_nm!r}")
+            ox = float(self.origin_nm[0])
+            oy = float(self.origin_nm[1])
+            if not (math.isfinite(ox) and math.isfinite(oy)):
+                raise ValueError(f"origin_nm entries must be finite, got {self.origin_nm!r}")
+            if isinstance(self.origin_nm, _DefaultOrigin):
+                self.origin_nm = _DefaultOrigin((ox, oy))
+                self._origin_defaulted = True
+            else:
+                self.origin_nm = (ox, oy)
+                self._origin_defaulted = False
+
+    @property
+    def frame_count(self) -> int:
+        return self.n_frames
+
+    @frame_count.setter
+    def frame_count(self, value: int) -> None:
+        self.n_frames = _validate_positive_int(value, "frame_count")
 
     @property
     def scan_rate_MHz(self) -> float:
@@ -161,8 +240,22 @@ class BeamEvent:
     def __post_init__(self) -> None:
         self.pos_nm = _coerce_vec3(self.pos_nm, "pos_nm")
         self.dir = _coerce_vec3(self.dir, "dir")
-        if self.energy_eV < 0.0:
-            raise ValueError(f"energy_eV must be non-negative, got {self.energy_eV}")
+        if not np.all(np.isfinite(self.pos_nm)):
+            raise ValueError(f"pos_nm must be finite, got {self.pos_nm}")
+        if not np.all(np.isfinite(self.dir)):
+            raise ValueError(f"dir must be finite, got {self.dir}")
+        if not math.isfinite(self.scan_time_ns):
+            raise ValueError(f"scan_time_ns must be finite, got {self.scan_time_ns}")
+        if not math.isfinite(self.energy_eV) or self.energy_eV < 0.0:
+            raise ValueError(f"energy_eV must be finite and non-negative, got {self.energy_eV}")
+        if not math.isfinite(self.beam_current_pA) or self.beam_current_pA < 0.0:
+            raise ValueError(
+                f"beam_current_pA must be finite and non-negative, got {self.beam_current_pA}"
+            )
+        if not math.isfinite(self.dwell_time_ns) or self.dwell_time_ns < 0.0:
+            raise ValueError(
+                f"dwell_time_ns must be finite and non-negative, got {self.dwell_time_ns}"
+            )
 
 
 @dataclass
@@ -276,11 +369,17 @@ class SEMImage:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.pixel_size_nm <= 0.0:
-            raise ValueError(f"pixel_size_nm must be positive, got {self.pixel_size_nm}")
-        if self.dwell_time_ns <= 0.0:
-            raise ValueError(f"dwell_time_ns must be positive, got {self.dwell_time_ns}")
-        if self.scan_rate_MHz <= 0.0:
-            raise ValueError(f"scan_rate_MHz must be positive, got {self.scan_rate_MHz}")
+        if not math.isfinite(self.pixel_size_nm) or self.pixel_size_nm <= 0.0:
+            raise ValueError(
+                f"pixel_size_nm must be finite and positive, got {self.pixel_size_nm}"
+            )
+        if not math.isfinite(self.dwell_time_ns) or self.dwell_time_ns <= 0.0:
+            raise ValueError(
+                f"dwell_time_ns must be finite and positive, got {self.dwell_time_ns}"
+            )
+        if not math.isfinite(self.scan_rate_MHz) or self.scan_rate_MHz <= 0.0:
+            raise ValueError(
+                f"scan_rate_MHz must be finite and positive, got {self.scan_rate_MHz}"
+            )
         if self.frame_count < 1:
             raise ValueError(f"frame_count must be >= 1, got {self.frame_count}")

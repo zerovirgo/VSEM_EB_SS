@@ -202,6 +202,10 @@ class GeoMaterial:
             raise ValueError(f"Z_eff must be finite and >= 0 for {self.name}, got {self.Z_eff}")
         if not math.isfinite(self.A_eff):
             raise ValueError(f"A_eff must be finite for {self.name}, got {self.A_eff}")
+        if not math.isfinite(self.eps_r_static) or self.eps_r_static <= 0.0:
+            raise ValueError(
+                f"eps_r_static must be finite and > 0 for {self.name}, got {self.eps_r_static}"
+            )
 
         if self.category == MaterialCategory.VACUUM:
             if self.density_g_cm3 < 0.0:
@@ -213,9 +217,10 @@ class GeoMaterial:
                 )
             if self.A_eff <= 0.0:
                 raise ValueError(f"A_eff must be > 0 for {self.name}, got {self.A_eff}")
-            if self.mean_excitation_eV <= 0.0:
+            if not math.isfinite(self.mean_excitation_eV) or self.mean_excitation_eV <= 0.0:
                 raise ValueError(
-                    f"mean_excitation_eV must be > 0 for {self.name}, got {self.mean_excitation_eV}"
+                    f"mean_excitation_eV must be finite and > 0 for {self.name}, "
+                    f"got {self.mean_excitation_eV}"
                 )
 
         # Normalize composition and components so both representations stay synchronized.
@@ -224,8 +229,8 @@ class GeoMaterial:
             total_mass = 0.0
             for sym, count in self.composition.items():
                 el = get_element(sym)
-                if count <= 0.0:
-                    raise ValueError(f"Atom count for {sym} must be > 0, got {count}")
+                if not math.isfinite(count) or count <= 0.0:
+                    raise ValueError(f"Atom count for {sym} must be finite and > 0, got {count}")
                 mass = float(count) * el.A
                 resolved.append((el, mass))
                 total_mass += mass
@@ -233,6 +238,12 @@ class GeoMaterial:
             if self.molar_mass_g_mol <= 0.0:
                 self.molar_mass_g_mol = total_mass
         elif self.components:
+            for el, w in self.components:
+                if not math.isfinite(w) or w <= 0.0:
+                    raise ValueError(
+                        f"Component weight fraction for {el.symbol} in {self.name} "
+                        f"must be finite and > 0, got {w}"
+                    )
             total_w = sum(w for _, w in self.components)
             if abs(total_w - 1.0) > 1e-5:
                 raise ValueError(
@@ -353,10 +364,12 @@ class GeoMaterial:
         Includes metallic TCR, semiconductor intrinsic + RIC, and insulator
         dark thermally activated + Poole-Frenkel + RIC + dielectric breakdown.
         """
-        if temperature_K <= 0.0:
-            raise ValueError(f"temperature_K must be > 0, got {temperature_K}")
-        if dose_rate_Gy_s < 0.0:
-            raise ValueError(f"dose_rate_Gy_s must be >= 0, got {dose_rate_Gy_s}")
+        if not math.isfinite(temperature_K) or temperature_K <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+        if not math.isfinite(dose_rate_Gy_s) or dose_rate_Gy_s < 0.0:
+            raise ValueError(f"dose_rate_Gy_s must be finite and >= 0, got {dose_rate_Gy_s}")
+        if not math.isfinite(e_field_V_nm):
+            raise ValueError(f"e_field_V_nm must be finite, got {e_field_V_nm}")
 
         if self.category == MaterialCategory.VACUUM:
             return 0.0
@@ -413,6 +426,10 @@ class GeoMaterial:
         e_field_V_nm: float = 0.0,
     ) -> float:
         """Poole-Frenkel assisted Arrhenius trap detrapping rate in ns^-1."""
+        if not math.isfinite(temperature_K) or temperature_K <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+        if not math.isfinite(e_field_V_nm):
+            raise ValueError(f"e_field_V_nm must be finite, got {e_field_V_nm}")
         if (
             self.category in (MaterialCategory.METAL, MaterialCategory.VACUUM)
             or self.attempt_freq_ns_inv <= 0.0
@@ -506,6 +523,10 @@ class GeoMaterial:
                 for item in raw_components:
                     el = get_element(item["symbol"])
                     cnt = float(item["atom_count"])
+                    if not math.isfinite(cnt) or cnt <= 0.0:
+                        raise ValueError(
+                            f"atom_count for {el.symbol} must be finite and > 0, got {cnt}"
+                        )
                     m = cnt * el.A
                     masses.append((el, m))
                     total_m += m
@@ -563,15 +584,15 @@ class GeoMixture(GeoMaterial):
     ) -> GeoMixture:
         if not weight_fractions:
             raise ValueError("weight_fractions must be non-empty.")
-        if density_g_cm3 <= 0.0:
-            raise ValueError(f"density_g_cm3 must be > 0, got {density_g_cm3}")
+        if not math.isfinite(density_g_cm3) or density_g_cm3 <= 0.0:
+            raise ValueError(f"density_g_cm3 must be finite and > 0, got {density_g_cm3}")
 
         resolved: list[tuple[GeoElement, float]] = []
         total_w = 0.0
         for key, frac in weight_fractions.items():
             w = float(frac)
-            if w <= 0.0:
-                raise ValueError(f"Weight fraction must be > 0, got {w} for {key!r}")
+            if not math.isfinite(w) or w <= 0.0:
+                raise ValueError(f"Weight fraction must be finite and > 0, got {w} for {key!r}")
             el = key if isinstance(key, GeoElement) else get_element(key)
             resolved.append((el, w))
             total_w += w
@@ -608,16 +629,16 @@ class GeoMixture(GeoMaterial):
     ) -> GeoMixture:
         if not atom_counts:
             raise ValueError("atom_counts must be non-empty.")
-        if density_g_cm3 <= 0.0:
-            raise ValueError(f"density_g_cm3 must be > 0, got {density_g_cm3}")
+        if not math.isfinite(density_g_cm3) or density_g_cm3 <= 0.0:
+            raise ValueError(f"density_g_cm3 must be finite and > 0, got {density_g_cm3}")
 
         weights: dict[GeoElement, float] = {}
         comp_dict: dict[str, float] = {}
         molar_mass = 0.0
         for key, cnt in atom_counts.items():
             n = float(cnt)
-            if n <= 0.0:
-                raise ValueError(f"Atom count must be > 0, got {n} for {key!r}")
+            if not math.isfinite(n) or n <= 0.0:
+                raise ValueError(f"Atom count must be finite and > 0, got {n} for {key!r}")
             el = key if isinstance(key, GeoElement) else get_element(key)
             weights[el] = weights.get(el, 0.0) + n * el.A
             comp_dict[el.symbol] = comp_dict.get(el.symbol, 0.0) + n
@@ -656,9 +677,18 @@ class GeoMixture(GeoMaterial):
             n = float(natoms)
             if not math.isfinite(n) or n <= 0.0:
                 raise ValueError(f"natoms must be finite and > 0, got {natoms}")
-            atoms: dict[str, tuple[GeoElement, float]] = getattr(self, "_incremental_atoms", None)
+            atoms: dict[str, tuple[GeoElement, float]] | None = getattr(
+                self, "_incremental_atoms", None
+            )
             if atoms is None:
                 atoms = {}
+                if self.composition:
+                    for sym, cnt in self.composition.items():
+                        e_existing = get_element(sym)
+                        atoms[e_existing.symbol] = (e_existing, float(cnt))
+                elif self.components:
+                    for e_existing, w_existing in self.components:
+                        atoms[e_existing.symbol] = (e_existing, float(w_existing) / e_existing.A)
                 self._incremental_atoms = atoms
             if el.symbol in atoms:
                 prev_el, prev_n = atoms[el.symbol]
@@ -683,18 +713,21 @@ class GeoMixture(GeoMaterial):
             wf = float(weight_fraction)
             if not math.isfinite(wf) or wf <= 0.0 or wf > 1.0:
                 raise ValueError(f"weight_fraction must be in (0, 1], got {weight_fraction}")
-            weights: dict[str, tuple[GeoElement, float]] = getattr(
+            weights: dict[str, tuple[GeoElement, float]] | None = getattr(
                 self, "_incremental_weights", None
             )
             if weights is None:
                 weights = {}
-                self._incremental_weights = weights
+                if self.components:
+                    for e_existing, w_existing in self.components:
+                        weights[e_existing.symbol] = (e_existing, float(w_existing))
             prev_total_w = sum(w for _, w in weights.values())
             total_w = prev_total_w + wf
             if total_w > 1.0 + 1.0e-6:
                 raise ValueError(
                     f"Cumulative weight fractions exceed 1.0 (got {total_w:.6f})"
                 )
+            self._incremental_weights = weights
             if el.symbol in weights:
                 prev_el, prev_w = weights[el.symbol]
                 weights[el.symbol] = (prev_el, prev_w + wf)
@@ -818,14 +851,18 @@ class GeoMedium:
 
     def __post_init__(self) -> None:
         self.field_type = FieldType(self.field_type)
-        if self.temperature_K <= 0.0:
-            raise ValueError(f"temperature_K must be > 0, got {self.temperature_K}")
-        if self.max_step_nm <= 0.0:
-            raise ValueError(f"max_step_nm must be > 0, got {self.max_step_nm}")
-        if self.min_energy_eV < 0.0:
-            raise ValueError(f"min_energy_eV must be >= 0, got {self.min_energy_eV}")
-        if self.boundary_epsil_nm <= 0.0:
-            raise ValueError(f"boundary_epsil_nm must be > 0, got {self.boundary_epsil_nm}")
+        if not math.isfinite(self.bias_voltage_V):
+            raise ValueError(f"bias_voltage_V must be finite, got {self.bias_voltage_V}")
+        if not math.isfinite(self.temperature_K) or self.temperature_K <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {self.temperature_K}")
+        if not math.isfinite(self.max_step_nm) or self.max_step_nm <= 0.0:
+            raise ValueError(f"max_step_nm must be finite and > 0, got {self.max_step_nm}")
+        if not math.isfinite(self.min_energy_eV) or self.min_energy_eV < 0.0:
+            raise ValueError(f"min_energy_eV must be finite and >= 0, got {self.min_energy_eV}")
+        if not math.isfinite(self.boundary_epsil_nm) or self.boundary_epsil_nm <= 0.0:
+            raise ValueError(
+                f"boundary_epsil_nm must be finite and > 0, got {self.boundary_epsil_nm}"
+            )
         if self.is_sensitive_detector and self.detector_id < 0:
             raise ValueError(
                 "Sensitive detector medium must have detector_id >= 0, "

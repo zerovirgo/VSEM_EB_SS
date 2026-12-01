@@ -659,7 +659,8 @@ def export_trajectories_vtp(
     max_points_per_track: int = 200,
 ) -> Path:
     """Export 3D particle trajectories as VTK XML PolyData (``.vtp``) polylines."""
-    from vsem_eb_ss.viz.scene3d import decimate_trajectory
+    if max_points_per_track == 1:
+        raise ValueError(f"max_points_per_track must be >= 2 (or <= 0 to disable), got {max_points_per_track}")
 
     valid_tracks: list[Any] = []
     for trk in tracks:
@@ -687,12 +688,11 @@ def export_trajectories_vtp(
         pts_full = np.asarray(trk.traj_pos_nm, dtype=np.float64)
         n_full = pts_full.shape[0]
         if max_points_per_track > 0 and n_full > max_points_per_track:
-            sample_idx = np.unique(
-                np.linspace(0, n_full - 1, max_points_per_track, dtype=np.int64)
-            )
-            pts = decimate_trajectory(pts_full, max_points=max_points_per_track)
-            if len(pts) != len(sample_idx):
-                sample_idx = np.unique(np.linspace(0, n_full - 1, len(pts), dtype=np.int64))
+            raw_idx = np.round(np.linspace(0, n_full - 1, max_points_per_track)).astype(np.int64)
+            raw_idx[0] = 0
+            raw_idx[-1] = n_full - 1
+            sample_idx = np.unique(raw_idx)
+            pts = pts_full[sample_idx]
         else:
             pts = pts_full
             sample_idx = np.arange(n_full, dtype=np.int64)

@@ -50,6 +50,7 @@ markers = [
     "cuda: requires physical NVIDIA CUDA GPU",
     "cudasim: runs Numba CUDA kernels under NUMBA_ENABLE_CUDASIM=1",
     "e2e: end-to-end opaque-box test suite",
+    "tier5: white-box adversarial coverage hardening tests",
 ]
 
 [tool.ruff]

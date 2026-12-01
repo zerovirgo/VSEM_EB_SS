@@ -176,7 +176,20 @@ def compile_materials(
     min_energy_override_eV: float | None = None,
 ) -> CompiledMaterials:
     """Compile flat lookup tables for all media in ``geometry.medium_map`` at ``temperature_K``."""
-    temp = max(float(temperature_K), 1.0)
+    t_val = float(temperature_K)
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+    if int(n_energy) < 2 or int(n_omega) < 2:
+        raise ValueError(f"n_energy and n_omega must be >= 2, got ({n_energy}, {n_omega})")
+    if (
+        not (math.isfinite(e_min_eV) and math.isfinite(e_max_eV))
+        or e_min_eV <= 0.0
+        or e_min_eV >= e_max_eV
+    ):
+        raise ValueError(
+            f"Expected finite 0 < e_min_eV < e_max_eV, got ({e_min_eV}, {e_max_eV})"
+        )
+    temp = max(t_val, 1.0)
     medium_map = geometry.medium_map
     n_media = (max(medium_map.keys()) + 1) if medium_map else 1
 

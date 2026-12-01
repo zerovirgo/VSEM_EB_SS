@@ -150,8 +150,8 @@ def apply_rc_bandwidth_filter(
     expected_shape = (scan_config.ny, scan_config.nx)
     if arr.shape != expected_shape:
         raise ValueError(f"signal_2d shape {arr.shape} does not match (ny, nx)={expected_shape}")
-    if tau_rc_ns < 0.0:
-        raise ValueError(f"tau_rc_ns must be non-negative, got {tau_rc_ns}")
+    if not math.isfinite(tau_rc_ns) or tau_rc_ns < 0.0:
+        raise ValueError(f"tau_rc_ns must be finite and non-negative, got {tau_rc_ns}")
     if tau_rc_ns == 0.0:
         return arr.copy()
 
@@ -210,19 +210,30 @@ def apply_dead_time(
     tuple[list[DetectorSimHit], int]
         ``(accepted_hits, lost_count)``.
     """
-    if dead_time_ns < 0.0:
-        raise ValueError(f"dead_time_ns must be non-negative, got {dead_time_ns}")
+    if not math.isfinite(dead_time_ns) or dead_time_ns < 0.0:
+        raise ValueError(f"dead_time_ns must be finite and non-negative, got {dead_time_ns}")
     if mode not in ("non_paralyzable", "paralyzable"):
         raise ValueError(f"mode must be 'non_paralyzable' or 'paralyzable', got {mode!r}")
-    if dead_time_ns == 0.0 or not hits:
-        return list(hits), 0
+
+    if scan_config is not None:
+        valid_hits = [
+            h
+            for h in hits
+            if math.isfinite(float(h.tof_ns))
+            and 0 <= int(h.pixel_ix) < scan_config.nx
+            and 0 <= int(h.pixel_iy) < scan_config.ny
+        ]
+    else:
+        valid_hits = [h for h in hits if math.isfinite(float(h.tof_ns))]
+    if dead_time_ns == 0.0 or not valid_hits:
+        return valid_hits, 0
 
     use_scan_offset = False
-    if scan_config is not None and len(hits) > 1:
-        distinct_pixels = {(int(h.pixel_ix), int(h.pixel_iy)) for h in hits}
+    if scan_config is not None and len(valid_hits) > 1:
+        distinct_pixels = {(int(h.pixel_ix), int(h.pixel_iy)) for h in valid_hits}
         if len(distinct_pixels) > 1:
-            min_tof = min(float(h.tof_ns) for h in hits)
-            max_tof = max(float(h.tof_ns) for h in hits)
+            min_tof = min(float(h.tof_ns) for h in valid_hits)
+            max_tof = max(float(h.tof_ns) for h in valid_hits)
             if (max_tof - min_tof) <= scan_config.dwell_time_ns:
                 use_scan_offset = True
 
@@ -241,7 +252,7 @@ def apply_dead_time(
             prev_iy = iy
 
         events_per_pix: dict[tuple[int, int], dict[int, int]] = {}
-        for h in hits:
+        for h in valid_hits:
             key = (int(h.pixel_ix), int(h.pixel_iy))
             ev_map = events_per_pix.setdefault(key, {})
             ev_id = int(h.event_id)
@@ -252,7 +263,7 @@ def apply_dead_time(
                 ev_map[ev_id] = ev_rank
 
         timed_hits: list[tuple[float, int, DetectorSimHit]] = []
-        for h in hits:
+        for h in valid_hits:
             key = (int(h.pixel_ix), int(h.pixel_iy))
             ev_map = events_per_pix[key]
             ev_rank = ev_map[int(h.event_id)]
@@ -263,7 +274,7 @@ def apply_dead_time(
         timed_hits.sort(key=lambda item: (item[0], item[1]))
     else:
         timed_hits = sorted(
-            ((float(h.tof_ns), h.hit_id, h) for h in hits),
+            ((float(h.tof_ns), h.hit_id, h) for h in valid_hits),
             key=lambda item: (item[0], item[1]),
         )
 
@@ -297,11 +308,12 @@ def quantize_adc_16bit(
     as saturated (underflow) when ``flag_underflow=True``; exact ``v_min_V``
     (e.g. ``0.0 V`` dark baseline) is not flagged as saturated.
     """
-    if v_max_V <= v_min_V:
-        raise ValueError(f"v_max_V ({v_max_V}) must exceed v_min_V ({v_min_V})")
+    if not (math.isfinite(v_min_V) and math.isfinite(v_max_V)) or v_max_V <= v_min_V:
+        raise ValueError(f"v_max_V ({v_max_V}) must be finite and exceed v_min_V ({v_min_V})")
     v = np.asarray(voltage_V, dtype=np.float64)
     saturated = (v >= v_max_V) | (v < v_min_V) if flag_underflow else (v >= v_max_V)
-    norm = np.clip((v - v_min_V) / (v_max_V - v_min_V), 0.0, 1.0)
+    raw_norm = (v - v_min_V) / (v_max_V - v_min_V)
+    norm = np.clip(np.nan_to_num(raw_norm, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
     counts = np.rint(norm * 65535.0).astype(np.uint16)
     return counts, saturated.astype(np.bool_)
 

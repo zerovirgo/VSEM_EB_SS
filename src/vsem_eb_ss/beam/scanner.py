@@ -10,6 +10,7 @@ Implements Feature #21:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import numpy as np
@@ -143,8 +144,15 @@ class BeamScanner:
         temperature_K: float | None = None,
         fixed_electrons_per_pixel: int | None = None,
     ) -> None:
-        if frame_overhead_ns < 0.0:
-            raise ValueError(f"frame_overhead_ns must be >= 0, got {frame_overhead_ns}")
+        if not math.isfinite(frame_overhead_ns) or frame_overhead_ns < 0.0:
+            raise ValueError(
+                f"frame_overhead_ns must be finite and >= 0, got {frame_overhead_ns}"
+            )
+        if temperature_K is not None:
+            t_val = float(temperature_K)
+            if not math.isfinite(t_val) or t_val <= 0.0:
+                raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
+            temperature_K = t_val
         if fixed_electrons_per_pixel is not None and fixed_electrons_per_pixel < 0:
             raise ValueError(
                 f"fixed_electrons_per_pixel must be >= 0, got {fixed_electrons_per_pixel}"

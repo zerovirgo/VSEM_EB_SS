@@ -157,6 +157,20 @@ def boris_step_arrays(
     e_arr = np.asarray(E_V_nm, dtype=np.float64)
     b_arr = np.asarray(B_T, dtype=np.float64)
 
+    if not math.isfinite(mass_me) or mass_me <= 0.0:
+        raise ValueError(f"mass_me must be finite and > 0, got {mass_me}")
+    if not math.isfinite(charge_e):
+        raise ValueError(f"charge_e must be finite, got {charge_e}")
+    if not math.isfinite(dt_ns):
+        raise ValueError(f"dt_ns must be finite, got {dt_ns}")
+    if not (
+        np.all(np.isfinite(pos_arr))
+        and np.all(np.isfinite(u_arr))
+        and np.all(np.isfinite(e_arr))
+        and np.all(np.isfinite(b_arr))
+    ):
+        raise ValueError("pos_nm, u_nm_ns, E_V_nm, and B_T must contain only finite values")
+
     is_single = pos_arr.ndim == 1
     if is_single:
         pos_arr = pos_arr[np.newaxis, :]
@@ -219,11 +233,22 @@ class LorentzPusher:
     ) -> None:
         if method not in ("boris", "rk45"):
             raise ValueError(f"method must be 'boris' or 'rk45', got {method!r}")
-        if mass_me <= 0.0:
-            raise ValueError(f"mass_me must be > 0, got {mass_me}")
-        if rtol <= 0.0:
-            raise ValueError(f"rtol must be > 0, got {rtol}")
-        if dt_min_ns <= 0.0 or dt_max_ns < dt_min_ns:
+        if not math.isfinite(charge_e):
+            raise ValueError(f"charge_e must be finite, got {charge_e}")
+        if not math.isfinite(mass_me) or mass_me <= 0.0:
+            raise ValueError(f"mass_me must be finite and > 0, got {mass_me}")
+        if not math.isfinite(rtol) or rtol <= 0.0:
+            raise ValueError(f"rtol must be finite and > 0, got {rtol}")
+        if not math.isfinite(atol_pos_nm) or atol_pos_nm <= 0.0:
+            raise ValueError(f"atol_pos_nm must be finite and > 0, got {atol_pos_nm}")
+        if not math.isfinite(atol_vel_nm_ns) or atol_vel_nm_ns <= 0.0:
+            raise ValueError(f"atol_vel_nm_ns must be finite and > 0, got {atol_vel_nm_ns}")
+        if (
+            not math.isfinite(dt_min_ns)
+            or not math.isfinite(dt_max_ns)
+            or dt_min_ns <= 0.0
+            or dt_max_ns < dt_min_ns
+        ):
             raise ValueError(f"Invalid dt bounds: dt_min_ns={dt_min_ns}, dt_max_ns={dt_max_ns}")
         if max_substeps < 1:
             raise ValueError(f"max_substeps must be >= 1, got {max_substeps}")
@@ -408,6 +433,11 @@ class LorentzPusher:
                 factor = max(0.1, 0.9 * (err_norm ** -0.25))
                 h = sign * max(self.dt_min_ns, abs(h) * factor)
 
+        rem = t_end - t
+        if sign * rem > max(self.dt_min_ns, 1.0e-12 * abs(dt_total_ns)):
+            raise RuntimeError(
+                f"RK45 exhausted max_substeps={self.max_substeps} with {rem:.6g} ns remaining"
+            )
         return x, u
 
     def step(
@@ -424,14 +454,25 @@ class LorentzPusher:
         v = np.asarray(vel_nm_ns, dtype=np.float64)
         if x.shape != (3,) or v.shape != (3,):
             raise ValueError(f"pos_nm and vel_nm_ns must have shape (3,), got {x.shape}, {v.shape}")
+        if not (np.all(np.isfinite(x)) and np.all(np.isfinite(v))):
+            raise ValueError("pos_nm and vel_nm_ns must contain only finite values")
 
-        u = _vel_energy_to_u(v, energy_eV=float(energy_eV), mass_me=self.mass_me)
+        e_in = float(energy_eV)
         dt = float(dt_ns)
+        t0 = float(time_ns)
+        if not math.isfinite(e_in) or e_in < 0.0:
+            raise ValueError(f"energy_eV must be finite and >= 0, got {energy_eV}")
+        if not math.isfinite(dt):
+            raise ValueError(f"dt_ns must be finite, got {dt_ns}")
+        if not math.isfinite(t0):
+            raise ValueError(f"time_ns must be finite, got {time_ns}")
+
+        u = _vel_energy_to_u(v, energy_eV=e_in, mass_me=self.mass_me)
 
         if self.method == "boris":
-            x_new, u_new = self._boris_single_step(x, u, em_field, dt, float(time_ns))
+            x_new, u_new = self._boris_single_step(x, u, em_field, dt, t0)
         else:
-            x_new, u_new = self._rk45_advance(x, u, em_field, dt, float(time_ns))
+            x_new, u_new = self._rk45_advance(x, u, em_field, dt, t0)
 
         gamma_new = _u_to_gamma(u_new)
         v_new = u_new / gamma_new
@@ -452,13 +493,26 @@ class LorentzPusher:
         stop_fn: Callable[[np.ndarray, np.ndarray, float, float], bool] | None = None,
     ) -> TrajectoryResult:
         """Integrate a particle trajectory up to ``t_max_ns`` or until ``stop_fn`` returns True."""
-        if t_max_ns < 0.0:
-            raise ValueError(f"t_max_ns must be >= 0, got {t_max_ns}")
+        if not math.isfinite(t_max_ns) or t_max_ns < 0.0:
+            raise ValueError(f"t_max_ns must be finite and >= 0, got {t_max_ns}")
+        if not math.isfinite(time_ns):
+            raise ValueError(f"time_ns must be finite, got {time_ns}")
+        if not math.isfinite(energy_eV) or energy_eV < 0.0:
+            raise ValueError(f"energy_eV must be finite and >= 0, got {energy_eV}")
+        if not math.isfinite(max_step_nm) or max_step_nm <= 0.0:
+            raise ValueError(f"max_step_nm must be finite and > 0, got {max_step_nm}")
+        if dt_ns is not None and (not math.isfinite(dt_ns) or dt_ns <= 0.0):
+            raise ValueError(f"dt_ns must be finite and > 0 when specified, got {dt_ns}")
         if max_steps < 1:
             raise ValueError(f"max_steps must be >= 1, got {max_steps}")
 
         x = np.asarray(pos_nm, dtype=np.float64).copy()
         v = np.asarray(vel_nm_ns, dtype=np.float64).copy()
+        if x.shape != (3,) or v.shape != (3,):
+            raise ValueError(f"pos_nm and vel_nm_ns must have shape (3,), got {x.shape}, {v.shape}")
+        if not (np.all(np.isfinite(x)) and np.all(np.isfinite(v))):
+            raise ValueError("pos_nm and vel_nm_ns must contain only finite values")
+
         u0 = _vel_energy_to_u(v, energy_eV=float(energy_eV), mass_me=self.mass_me)
         e = _u_to_energy_eV(u0, mass_me=self.mass_me)
         v = u0 / _u_to_gamma(u0)

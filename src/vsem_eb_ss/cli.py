@@ -97,6 +97,36 @@ def _validate_positive(name: str, value: float) -> float:
     return v
 
 
+def _validate_non_negative(name: str, value: float) -> float:
+    v = float(value)
+    if not np.isfinite(v) or v < 0.0:
+        raise _CLIError(f"{name} must be finite and non-negative, got {value!r}")
+    return v
+
+
+def _validate_finite(name: str, value: float) -> float:
+    v = float(value)
+    if not np.isfinite(v):
+        raise _CLIError(f"{name} must be finite, got {value!r}")
+    return v
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for RFC 8259 JSON."""
+    if isinstance(obj, float):
+        return obj if np.isfinite(obj) else None
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if np.isfinite(val) else None
+    if isinstance(obj, Mapping):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def _validate_positive_int(name: str, value: int) -> int:
     iv = int(value)
     if iv < 1:
@@ -247,9 +277,11 @@ def _parse_detector_list(
 
         if det_type in ("etd", "everhart_thornley"):
             if etd_grid_bias_V is not None:
-                cfg_kwargs["grid_bias_V"] = float(etd_grid_bias_V)
+                cfg_kwargs["grid_bias_V"] = _validate_finite("etd_grid_bias_V", etd_grid_bias_V)
             if etd_bandwidth_MHz is not None:
-                cfg_kwargs["bandwidth_MHz"] = _validate_positive("etd_bandwidth_MHz", etd_bandwidth_MHz)
+                cfg_kwargs["bandwidth_MHz"] = _validate_non_negative(
+                    "etd_bandwidth_MHz", etd_bandwidth_MHz
+                )
             try:
                 detectors.append(EverhartThornleyDetector(ETDConfig(**cfg_kwargs)))
             except (TypeError, ValueError) as exc:
@@ -375,7 +407,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
         "image_formats": list(_SUPPORTED_IMAGE_FORMATS),
     }
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(json.dumps(_sanitize_json(payload), indent=2, sort_keys=True, allow_nan=False))
     else:
         print(f"VSEM_EB_SS v{__version__} (schema {SCHEMA_VERSION})")
         print(
@@ -459,7 +491,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     energy_eV = _validate_positive(
         "energy_eV", args.energy if args.energy is not None else beam_cfg.get("energy_eV", 2000.0)
     )
-    beam_z_nm = float(args.beam_z if args.beam_z is not None else beam_cfg.get("z_start_nm", 200.0))
+    beam_z_nm = _validate_finite(
+        "beam_z_nm", args.beam_z if args.beam_z is not None else beam_cfg.get("z_start_nm", 200.0)
+    )
     temperature_K = _validate_positive(
         "temperature_K",
         args.temperature if args.temperature is not None else beam_cfg.get("temperature_K", 300.0),
@@ -594,7 +628,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     }
 
     if args.json:
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(json.dumps(_sanitize_json(summary), indent=2, sort_keys=True, allow_nan=False))
     else:
         print(
             f"Run complete: geometry={preset}, backend={summary['backend']}, "
@@ -714,7 +748,7 @@ def _cmd_redigitize(args: argparse.Namespace) -> int:
         "saved_files": saved_files,
     }
     if args.json:
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(json.dumps(_sanitize_json(summary), indent=2, sort_keys=True, allow_nan=False))
     else:
         print(
             f"Redigitize complete: hits={summary['n_hits']}, "
@@ -773,7 +807,7 @@ def _cmd_export_mesh(args: argparse.Namespace) -> int:
         exported["per_volume"] = {k: str(v) for k, v in per_vol.items()}
 
     if args.json:
-        print(json.dumps(exported, indent=2, sort_keys=True))
+        print(json.dumps(_sanitize_json(exported), indent=2, sort_keys=True, allow_nan=False))
     else:
         if "output" in exported:
             print(f"Exported {preset} geometry to {exported['output']}")
@@ -856,7 +890,7 @@ def _cmd_export_image(args: argparse.Namespace) -> int:
         "annotated": bool(args.annotated),
     }
     if args.json:
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(json.dumps(_sanitize_json(summary), indent=2, sort_keys=True, allow_nan=False))
     else:
         print(f"Exported SEM image to {saved}")
     return 0

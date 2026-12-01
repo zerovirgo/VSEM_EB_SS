@@ -252,6 +252,17 @@ def _prepare_display_array(
     diverging: bool = False,
 ) -> tuple[np.ndarray, float, float]:
     """Return ``(display_data, vmin, vmax)`` safe for constant, non-finite, or diverging images."""
+    if (
+        not (math.isfinite(low_percentile) and math.isfinite(high_percentile))
+        or not (0.0 <= low_percentile < high_percentile <= 100.0)
+    ):
+        raise ValueError(
+            f"Require finite 0 <= low_percentile < high_percentile <= 100, "
+            f"got ({low_percentile}, {high_percentile})"
+        )
+    if not math.isfinite(gamma) or gamma <= 0.0:
+        raise ValueError(f"gamma must be finite and positive, got {gamma}")
+
     raw = np.asarray(arr, dtype=np.float64)
     finite = raw[np.isfinite(raw)]
     if finite.size == 0:
@@ -344,8 +355,15 @@ def plot_sem_image(
 ) -> Figure:
     """Render a calibrated 2D SEM/EBI micrograph using headless-safe OO Matplotlib."""
     arr, resolved_ch, meta = _extract_image_array(image_or_sem, channel)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError(f"Image dimensions must be >= 1, got {arr.shape}")
     ny, nx = arr.shape
     px_nm = pixel_size_nm if pixel_size_nm is not None else meta.get("pixel_size_nm")
+    if px_nm is not None:
+        px_f = float(px_nm)
+        if not math.isfinite(px_f) or px_f <= 0.0:
+            raise ValueError(f"pixel_size_nm must be finite and positive, got {px_nm}")
+        px_nm = px_f
 
     resolved_cmap = LUT_COLORMAPS.get(cmap, cmap)
     diverging = resolved_cmap.lower().startswith("rdbu") or (
@@ -469,6 +487,18 @@ def plot_multichannel_sem(
     if not ch_list:
         raise ValueError("channels must be non-empty")
 
+    px_nm = float(sem_image.pixel_size_nm)
+    if not math.isfinite(px_nm) or px_nm <= 0.0:
+        raise ValueError(
+            f"pixel_size_nm must be finite and positive, got {sem_image.pixel_size_nm}"
+        )
+    for ch in ch_list:
+        arr_chk = np.asarray(sem_image.channels[ch])
+        if arr_chk.ndim != 2 or arr_chk.shape[0] < 1 or arr_chk.shape[1] < 1:
+            raise ValueError(
+                f"Channel {ch!r} must be a non-empty 2D array, got shape {arr_chk.shape}"
+            )
+
     n_ch = len(ch_list)
     cols = min(n_ch, 3) if ncols is None else max(1, int(ncols))
     rows = math.ceil(n_ch / cols)
@@ -518,8 +548,8 @@ def plot_multichannel_sem(
         subtitle = f"{ch}\n({', '.join(metric_bits)})" if metric_bits else ch
         ax.set_title(subtitle, fontsize=9.5, fontweight="bold")
 
-        if show_scale_bar and sem_image.pixel_size_nm > 0.0:
-            sb = compute_scale_bar(nx, float(sem_image.pixel_size_nm))
+        if show_scale_bar:
+            sb = compute_scale_bar(nx, px_nm)
             _draw_scale_bar(ax, nx, ny, sb)
 
         if show_histogram:
@@ -559,6 +589,22 @@ def save_figure(fig: Figure, output_path: str | Path, *, dpi: int = 150) -> Path
     return out
 
 
+def _sanitize_json_meta(obj: Any) -> Any:
+    """Recursively replace non-finite floats with None for strict RFC 8259 JSON."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_meta(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_meta(v) for v in obj]
+    return obj
+
+
 def save_tiff16(
     image_or_sem: SEMImage | np.ndarray,
     output_path: str | Path,
@@ -572,8 +618,13 @@ def save_tiff16(
 ) -> Path:
     """Export a 2D micrograph or :class:`SEMImage` channel as a lossless 16-bit TIFF."""
     arr, _ch, meta = _extract_image_array(image_or_sem, channel)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError(f"TIFF dimensions must be >= 1, got {arr.shape}")
     if pixel_size_nm is not None:
-        meta["pixel_size_nm"] = float(pixel_size_nm)
+        px_override = float(pixel_size_nm)
+        if not math.isfinite(px_override) or px_override <= 0.0:
+            raise ValueError(f"pixel_size_nm must be finite and positive, got {pixel_size_nm}")
+        meta["pixel_size_nm"] = px_override
 
     if arr.dtype == np.uint16 and normalize is not True:
         data_u16 = np.ascontiguousarray(arr, dtype=np.uint16)
@@ -592,13 +643,16 @@ def save_tiff16(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    px_nm = meta.get("pixel_size_nm")
     kwargs: dict[str, Any] = {
         "photometric": "minisblack",
-        "description": json.dumps(meta, sort_keys=True),
+        "description": json.dumps(_sanitize_json_meta(meta), sort_keys=True, allow_nan=False),
     }
-    px_nm = meta.get("pixel_size_nm")
-    if px_nm is not None and float(px_nm) > 0.0:
-        px_per_cm = 1.0e7 / float(px_nm)
+    if px_nm is not None:
+        px_f = float(px_nm)
+        if not math.isfinite(px_f) or px_f <= 0.0:
+            raise ValueError(f"pixel_size_nm must be finite and positive, got {px_nm}")
+        px_per_cm = 1.0e7 / px_f
         kwargs["resolution"] = (px_per_cm, px_per_cm)
         kwargs["resolutionunit"] = "CENTIMETER"
 
@@ -689,8 +743,19 @@ def save_png(
         raise ValueError(f"bit_depth must be 8 or 16, got {bit_depth}")
 
     arr, ch, meta = _extract_image_array(image_or_sem, channel)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError(f"PNG dimensions must be >= 1, got {arr.shape}")
     if pixel_size_nm is not None:
-        meta["pixel_size_nm"] = float(pixel_size_nm)
+        px_override = float(pixel_size_nm)
+        if not math.isfinite(px_override) or px_override <= 0.0:
+            raise ValueError(f"pixel_size_nm must be finite and positive, got {pixel_size_nm}")
+        meta["pixel_size_nm"] = px_override
+    elif meta.get("pixel_size_nm") is not None:
+        px_meta = float(meta["pixel_size_nm"])
+        if not math.isfinite(px_meta) or px_meta <= 0.0:
+            raise ValueError(
+                f"pixel_size_nm must be finite and positive, got {meta['pixel_size_nm']}"
+            )
 
     text_chunks: dict[str, str] = {"Software": "VSEM_EB_SS"}
     if ch is not None:

@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -43,8 +44,10 @@ class Grid3D:
     def __post_init__(self) -> None:
         if len(self.origin_nm) != 3 or len(self.spacing_nm) != 3 or len(self.shape) != 3:
             raise ValueError("origin_nm, spacing_nm, and shape must all have length 3")
-        if any(s <= 0.0 for s in self.spacing_nm):
-            raise ValueError(f"spacing_nm must be positive, got {self.spacing_nm}")
+        if any(not math.isfinite(float(o)) for o in self.origin_nm):
+            raise ValueError(f"origin_nm must be finite, got {self.origin_nm}")
+        if any(not math.isfinite(float(s)) or float(s) <= 0.0 for s in self.spacing_nm):
+            raise ValueError(f"spacing_nm must be finite and positive, got {self.spacing_nm}")
         if any(n < 1 for n in self.shape):
             raise ValueError(f"shape entries must be >= 1, got {self.shape}")
 
@@ -77,6 +80,8 @@ class Grid3D:
         p = np.asarray(pos_nm, dtype=np.float64)
         if p.shape != (3,):
             raise ValueError(f"pos_nm must have shape (3,), got {p.shape}")
+        if not np.all(np.isfinite(p)):
+            raise ValueError(f"pos_nm must contain only finite values, got {p}")
         idx_f = np.floor((p - np.asarray(self.origin_nm, dtype=np.float64)) / np.asarray(self.spacing_nm, dtype=np.float64) + 0.5)
         ix, iy, iz = int(idx_f[0]), int(idx_f[1]), int(idx_f[2])
         nx, ny, nz = self.shape
@@ -101,6 +106,8 @@ class BoundaryCondition:
     def __post_init__(self) -> None:
         if self.kind not in ("neumann", "dirichlet"):
             raise ValueError(f"BoundaryCondition.kind must be 'neumann' or 'dirichlet', got {self.kind!r}")
+        if not math.isfinite(float(self.value_V)):
+            raise ValueError(f"BoundaryCondition.value_V must be finite, got {self.value_V}")
 
 
 @dataclass(frozen=True)
@@ -147,7 +154,11 @@ class PoissonSolver3D:
             raise ValueError(f"Unknown solver mode: {solver!r}")
         self.solver_mode: Literal["auto", "direct", "cg", "bicgstab"] = solver
         self.tol = float(tol)
+        if not math.isfinite(self.tol) or self.tol <= 0.0:
+            raise ValueError(f"tol must be finite and > 0, got {tol}")
         self.maxiter = int(maxiter)
+        if self.maxiter < 1:
+            raise ValueError(f"maxiter must be >= 1, got {maxiter}")
 
         if eps_r is None:
             self.eps_r = np.ones((nx, ny, nz), dtype=np.float64)
@@ -155,8 +166,8 @@ class PoissonSolver3D:
             arr = np.asarray(eps_r, dtype=np.float64)
             if arr.shape != (nx, ny, nz):
                 raise ValueError(f"eps_r shape {arr.shape} != grid.shape {(nx, ny, nz)}")
-            if np.any(arr <= 0.0):
-                raise ValueError("eps_r must be strictly positive everywhere")
+            if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+                raise ValueError("eps_r must be finite and strictly positive everywhere")
             self.eps_r = arr.copy()
 
         if dirichlet_mask is None:
@@ -173,6 +184,8 @@ class PoissonSolver3D:
             dv = np.asarray(dirichlet_values_V, dtype=np.float64)
             if dv.shape != (nx, ny, nz):
                 raise ValueError(f"dirichlet_values_V shape {dv.shape} != grid.shape {(nx, ny, nz)}")
+            if not np.all(np.isfinite(dv)):
+                raise ValueError("dirichlet_values_V must contain only finite values")
             self.dirichlet_values_V = dv.copy()
 
         if floating_id_grid is None:
@@ -183,16 +196,22 @@ class PoissonSolver3D:
                 raise ValueError(f"floating_id_grid shape {fg.shape} != grid.shape {(nx, ny, nz)}")
             self.floating_id_grid = fg.copy()
 
-        self.floating_capacitance_F: dict[int, float] = (
-            {int(k): float(v) for k, v in floating_capacitance_F.items()}
-            if floating_capacitance_F is not None
-            else {}
-        )
-        self.floating_ref_V: dict[int, float] = (
-            {int(k): float(v) for k, v in floating_ref_V.items()}
-            if floating_ref_V is not None
-            else {}
-        )
+        self.floating_capacitance_F: dict[int, float] = {}
+        if floating_capacitance_F is not None:
+            for k, v in floating_capacitance_F.items():
+                cf = float(v)
+                if not math.isfinite(cf) or cf < 0.0:
+                    raise ValueError(
+                        f"floating_capacitance_F[{k}] must be finite and >= 0, got {v}"
+                    )
+                self.floating_capacitance_F[int(k)] = cf
+        self.floating_ref_V: dict[int, float] = {}
+        if floating_ref_V is not None:
+            for k, v in floating_ref_V.items():
+                rv = float(v)
+                if not math.isfinite(rv):
+                    raise ValueError(f"floating_ref_V[{k}] must be finite, got {v}")
+                self.floating_ref_V[int(k)] = rv
 
         self.potential_V = np.zeros((nx, ny, nz), dtype=np.float64)
         self._floating_potentials: dict[int, float] = {}
@@ -246,12 +265,21 @@ class PoissonSolver3D:
         mask_b = np.asarray(mask, dtype=bool)
         if mask_b.shape != self.grid.shape:
             raise ValueError(f"mask shape {mask_b.shape} != grid.shape {self.grid.shape}")
-        mask_changed = not np.array_equal(self.dirichlet_mask | mask_b, self.dirichlet_mask)
-        self.dirichlet_mask |= mask_b
         if np.ndim(values_V) == 0:
-            self.dirichlet_values_V[mask_b] = float(values_V)
+            v_scalar = float(values_V)
+            if not math.isfinite(v_scalar):
+                raise ValueError(f"values_V must be finite, got {values_V}")
+            mask_changed = not np.array_equal(self.dirichlet_mask | mask_b, self.dirichlet_mask)
+            self.dirichlet_mask |= mask_b
+            self.dirichlet_values_V[mask_b] = v_scalar
         else:
             val_arr = np.asarray(values_V, dtype=np.float64)
+            if val_arr.shape != self.grid.shape:
+                raise ValueError(f"values_V shape {val_arr.shape} != grid.shape {self.grid.shape}")
+            if not np.all(np.isfinite(val_arr[mask_b])):
+                raise ValueError("values_V must contain only finite values on mask")
+            mask_changed = not np.array_equal(self.dirichlet_mask | mask_b, self.dirichlet_mask)
+            self.dirichlet_mask |= mask_b
             self.dirichlet_values_V[mask_b] = val_arr[mask_b]
         if mask_changed:
             self._build_dof_map()
@@ -276,6 +304,7 @@ class PoissonSolver3D:
         cols_list: list[np.ndarray] = []
         vals_list: list[np.ndarray] = []
         rhs_bc = np.zeros(n_dofs, dtype=np.float64)
+        has_pinning = False
 
         def add_face_couplings(
             u1: np.ndarray,
@@ -284,6 +313,7 @@ class PoissonSolver3D:
             v1_dir: np.ndarray,
             v2_dir: np.ndarray,
         ) -> None:
+            nonlocal has_pinning
             diff = u1 != u2
             if not np.any(diff):
                 return
@@ -304,6 +334,7 @@ class PoissonSolver3D:
 
             only1 = (u1_d >= 0) & (u2_d < 0)
             if np.any(only1):
+                has_pinning = True
                 a = u1_d[only1]
                 gb = g_d[only1]
                 rows_list.append(a)
@@ -313,6 +344,7 @@ class PoissonSolver3D:
 
             only2 = (u2_d >= 0) & (u1_d < 0)
             if np.any(only2):
+                has_pinning = True
                 b = u2_d[only2]
                 gb = g_d[only2]
                 rows_list.append(b)
@@ -367,6 +399,7 @@ class PoissonSolver3D:
                 u_flat = u_slice.ravel()
                 active = u_flat >= 0
                 if np.any(active):
+                    has_pinning = True
                     u_a = u_flat[active]
                     g_a = EPSILON_0_E_V_NM * eps_slice.ravel()[active] * geom_factor
                     rows_list.append(u_a)
@@ -379,6 +412,7 @@ class PoissonSolver3D:
         for fid, u_k in self._floating_id_to_dof.items():
             c_f = self.floating_capacitance_F.get(fid, 0.0)
             if c_f > 0.0:
+                has_pinning = True
                 c_e_per_V = c_f / E_CHARGE_C
                 rows_list.append(np.array([u_k], dtype=np.int32))
                 cols_list.append(np.array([u_k], dtype=np.int32))
@@ -386,6 +420,12 @@ class PoissonSolver3D:
                 v_ref = self.floating_ref_V.get(fid, 0.0)
                 if v_ref != 0.0:
                     rhs_bc[u_k] += c_e_per_V * v_ref
+
+        if not has_pinning:
+            raise ValueError(
+                "Pure Neumann Poisson system is singular: specify at least one Dirichlet "
+                "boundary/cell or positive floating_capacitance_F"
+            )
 
         if rows_list:
             rows = np.concatenate(rows_list)
@@ -461,6 +501,8 @@ class PoissonSolver3D:
         rho = np.asarray(rho_e_nm3, dtype=np.float64)
         if rho.shape != self.grid.shape:
             raise ValueError(f"rho_e_nm3 shape {rho.shape} != grid.shape {self.grid.shape}")
+        if not np.all(np.isfinite(rho)):
+            raise ValueError("rho_e_nm3 must contain only finite values")
 
         if eff_eps_r is None:
             if self._cached_matrix is None or self._cached_bc_rhs is None:
@@ -474,8 +516,8 @@ class PoissonSolver3D:
             eps_eff = np.asarray(eff_eps_r, dtype=np.float64)
             if eps_eff.shape != self.grid.shape:
                 raise ValueError(f"eff_eps_r shape {eps_eff.shape} != grid.shape {self.grid.shape}")
-            if np.any(eps_eff <= 0.0):
-                raise ValueError("eff_eps_r must be strictly positive everywhere")
+            if not np.all(np.isfinite(eps_eff)) or np.any(eps_eff <= 0.0):
+                raise ValueError("eff_eps_r must be finite and strictly positive everywhere")
             mat, rhs_bc = self._assemble_system(eps_eff)
 
         rhs = rhs_bc.copy()
@@ -489,9 +531,12 @@ class PoissonSolver3D:
 
         if floating_charges_e:
             for fid, q_e in floating_charges_e.items():
+                qf = float(q_e)
+                if not math.isfinite(qf):
+                    raise ValueError(f"floating_charges_e[{fid}] must be finite, got {q_e}")
                 u_k = self._floating_id_to_dof.get(int(fid))
                 if u_k is not None:
-                    rhs[u_k] += float(q_e)
+                    rhs[u_k] += qf
 
         x = self._solve_linear(mat, rhs)
 

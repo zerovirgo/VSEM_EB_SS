@@ -133,10 +133,17 @@ class WaferStack:
             self.width_y_nm = float(width_nm)
         if not self.layers:
             raise ValueError("WaferStack requires at least one layer")
-        if self.width_x_nm <= 0.0 or self.width_y_nm <= 0.0:
-            raise ValueError("WaferStack width_x_nm and width_y_nm must be positive")
-        if self.world_margin_nm <= 0.0:
-            raise ValueError("WaferStack world_margin_nm must be positive")
+        if (
+            not math.isfinite(self.width_x_nm)
+            or not math.isfinite(self.width_y_nm)
+            or self.width_x_nm <= 0.0
+            or self.width_y_nm <= 0.0
+        ):
+            raise ValueError("WaferStack width_x_nm and width_y_nm must be finite and positive")
+        if not math.isfinite(self.world_margin_nm) or self.world_margin_nm <= 0.0:
+            raise ValueError("WaferStack world_margin_nm must be finite and positive")
+        if not math.isfinite(self.substrate_bias_V) or not math.isfinite(self.top_z_nm):
+            raise ValueError("WaferStack substrate_bias_V and top_z_nm must be finite")
         normalized: list[tuple[str, str | GeoMaterial, float]] = []
         for idx, entry in enumerate(self.layers):
             if len(entry) == 2:
@@ -152,9 +159,10 @@ class WaferStack:
             if not lname or not isinstance(lname, str):
                 raise ValueError(f"Layer {idx} name must be a non-empty string")
             _resolve_material(mat)
-            if float(thick) <= 0.0:
-                raise ValueError(f"Layer {lname!r} thickness must be positive, got {thick}")
-            normalized.append((lname, mat, float(thick)))
+            t_val = float(thick)
+            if not math.isfinite(t_val) or t_val <= 0.0:
+                raise ValueError(f"Layer {lname!r} thickness must be finite and positive, got {thick}")
+            normalized.append((lname, mat, t_val))
         self.layers = tuple(normalized)
 
     @property
@@ -231,6 +239,19 @@ class Trench:
     def __post_init__(self, material: str | GeoMaterial | None = None) -> None:
         if material is not None:
             self.dielectric_material = material
+        if any(
+            not math.isfinite(float(v))
+            for v in (
+                self.width_nm,
+                self.depth_nm,
+                self.length_nm,
+                self.sidewall_angle_deg,
+                self.substrate_thickness_nm,
+                self.wafer_width_x_nm,
+                self.world_margin_nm,
+            )
+        ):
+            raise ValueError("All Trench numeric dimensions must be finite")
         if self.width_nm <= 0.0 or self.depth_nm <= 0.0 or self.length_nm <= 0.0:
             raise ValueError("Trench width_nm, depth_nm, length_nm must be positive")
         if self.substrate_thickness_nm <= 0.0 or self.world_margin_nm <= 0.0:
@@ -240,8 +261,8 @@ class Trench:
         if not (45.0 < self.sidewall_angle_deg <= 90.0):
             raise ValueError("sidewall_angle_deg must be in (45.0, 90.0]")
         h_diel = self.depth_nm if self.dielectric_thickness_nm is None else float(self.dielectric_thickness_nm)
-        if h_diel < self.depth_nm:
-            raise ValueError("dielectric_thickness_nm must be >= depth_nm")
+        if not math.isfinite(h_diel) or h_diel < self.depth_nm:
+            raise ValueError("dielectric_thickness_nm must be finite and >= depth_nm")
         self._h_diel = h_diel
         if self.bottom_width_nm <= 0.0:
             raise ValueError(
@@ -446,11 +467,23 @@ class Via:
             self.via_material = material
         if floating is not None:
             self.grounded = not bool(floating)
+        if any(
+            not math.isfinite(float(v))
+            for v in (
+                self.diameter_nm,
+                self.depth_nm,
+                self.bias_voltage_V,
+                self.substrate_thickness_nm,
+                self.wafer_width_nm,
+                self.world_margin_nm,
+            )
+        ):
+            raise ValueError("All Via numeric dimensions must be finite")
         if self.diameter_nm <= 0.0 or self.depth_nm <= 0.0:
             raise ValueError("Via diameter_nm and depth_nm must be positive")
         d_bot = self.diameter_nm if self.bottom_diameter_nm is None else float(self.bottom_diameter_nm)
-        if d_bot <= 0.0:
-            raise ValueError("Via bottom_diameter_nm must be positive")
+        if not math.isfinite(d_bot) or d_bot <= 0.0:
+            raise ValueError("Via bottom_diameter_nm must be finite and positive")
         self._d_bot = d_bot
         if self.wafer_width_nm <= max(self.diameter_nm, d_bot):
             raise ValueError("wafer_width_nm must exceed via diameter")
@@ -461,15 +494,15 @@ class Via:
             self._eff_gap = 0.0
         else:
             gap = 20.0 if self.bottom_gap_nm is None else float(self.bottom_gap_nm)
-            if gap <= 0.0:
-                raise ValueError("Floating Via requires positive bottom_gap_nm")
+            if not math.isfinite(gap) or gap <= 0.0:
+                raise ValueError("Floating Via requires finite positive bottom_gap_nm")
             self._eff_gap = gap
 
         min_diel = self.depth_nm + self._eff_gap
         h_diel = min_diel if self.dielectric_thickness_nm is None else float(self.dielectric_thickness_nm)
-        if h_diel < min_diel - 1.0e-9:
+        if not math.isfinite(h_diel) or h_diel < min_diel - 1.0e-9:
             raise ValueError(
-                f"dielectric_thickness_nm ({h_diel}) must be >= depth_nm + bottom_gap_nm ({min_diel})"
+                f"dielectric_thickness_nm ({h_diel}) must be finite and >= depth_nm + bottom_gap_nm ({min_diel})"
             )
         self._h_diel = h_diel
         _resolve_material(self.via_material)
@@ -579,11 +612,23 @@ class ContactHole:
     world_margin_nm: float = 300.0
 
     def __post_init__(self) -> None:
+        if any(
+            not math.isfinite(float(v))
+            for v in (
+                self.diameter_nm,
+                self.depth_nm,
+                self.substrate_thickness_nm,
+                self.wafer_width_nm,
+                self.liner_thickness_nm,
+                self.world_margin_nm,
+            )
+        ):
+            raise ValueError("All ContactHole numeric dimensions must be finite")
         if self.diameter_nm <= 0.0 or self.depth_nm <= 0.0:
             raise ValueError("ContactHole diameter_nm and depth_nm must be positive")
         d_bot = self.diameter_nm if self.bottom_diameter_nm is None else float(self.bottom_diameter_nm)
-        if d_bot <= 0.0:
-            raise ValueError("ContactHole bottom_diameter_nm must be positive")
+        if not math.isfinite(d_bot) or d_bot <= 0.0:
+            raise ValueError("ContactHole bottom_diameter_nm must be finite and positive")
         self._d_bot = d_bot
         if self.liner_thickness_nm < 0.0:
             raise ValueError("liner_thickness_nm must be >= 0")
@@ -975,6 +1020,21 @@ class MetalLine:
     def __post_init__(self, material: str | GeoMaterial | None = None) -> None:
         if material is not None:
             self.line_material = material
+        if any(
+            not math.isfinite(float(v))
+            for v in (
+                self.width_nm,
+                self.height_nm,
+                self.length_nm,
+                self.dielectric_thickness_nm,
+                self.substrate_thickness_nm,
+                self.wafer_width_x_nm,
+                self.pitch_nm,
+                self.bias_voltage_V,
+                self.world_margin_nm,
+            )
+        ):
+            raise ValueError("All MetalLine numeric dimensions must be finite")
         if self.width_nm <= 0.0 or self.height_nm <= 0.0 or self.length_nm <= 0.0:
             raise ValueError("MetalLine width_nm, height_nm, length_nm must be positive")
         if self.n_lines < 1:
@@ -1085,6 +1145,20 @@ class DefectParticle:
             self.diameter_nm = 2.0 * float(radius_nm)
         if material is not None:
             self.particle_material = material
+        cx, cy = self.center_xy_nm
+        if any(
+            not math.isfinite(float(v))
+            for v in (
+                self.diameter_nm,
+                self.dielectric_thickness_nm,
+                cx,
+                cy,
+                self.wafer_width_nm,
+                self.substrate_thickness_nm,
+                self.world_margin_nm,
+            )
+        ):
+            raise ValueError("All DefectParticle numeric dimensions must be finite")
         if self.diameter_nm <= 0.0:
             raise ValueError("DefectParticle diameter_nm must be positive")
         if self.shape_kind not in ("sphere", "irregular"):
@@ -1095,7 +1169,6 @@ class DefectParticle:
             raise ValueError("Invalid substrate/dielectric thickness")
         if self.world_margin_nm <= 0.0:
             raise ValueError("DefectParticle world_margin_nm must be positive")
-        cx, cy = self.center_xy_nm
         r = 0.5 * self.diameter_nm
         if abs(cx) + r > 0.5 * self.wafer_width_nm or abs(cy) + r > 0.5 * self.wafer_width_nm:
             raise ValueError("DefectParticle center_xy_nm places particle outside wafer footprint")
@@ -1213,8 +1286,31 @@ class ChamberBuilder:
     inlens_r_max_frac: float = 0.85
 
     def __post_init__(self) -> None:
+        if any(
+            not math.isfinite(float(v))
+            for v in (
+                self.working_distance_nm,
+                self.chamber_radius_nm,
+                self.wall_thickness_nm,
+                self.chamber_bottom_z_nm,
+                self.chamber_top_z_nm,
+                self.stage_radius_nm,
+                self.stage_thickness_nm,
+                self.wafer_bottom_z_nm,
+                self.pole_piece_inner_radius_nm,
+                self.pole_piece_outer_radius_nm,
+                self.pole_piece_height_nm,
+                self.etd_grid_bias_V,
+                self.inlens_bias_V,
+                self.inlens_r_min_frac,
+                self.inlens_r_max_frac,
+            )
+        ):
+            raise ValueError("All ChamberBuilder numeric parameters must be finite")
         if self.working_distance_nm <= 0.0 or self.chamber_radius_nm <= 0.0 or self.wall_thickness_nm <= 0.0:
             raise ValueError("Chamber dimensions must be positive")
+        if self.stage_radius_nm <= 0.0 or self.stage_thickness_nm <= 0.0 or self.pole_piece_height_nm <= 0.0:
+            raise ValueError("Stage and pole piece dimensions must be positive")
         if self.pole_piece_inner_radius_nm <= 0.0 or self.pole_piece_outer_radius_nm <= self.pole_piece_inner_radius_nm:
             raise ValueError("Pole piece requires 0 < inner_radius < outer_radius")
         if self.pole_piece_outer_radius_nm >= self.chamber_radius_nm:

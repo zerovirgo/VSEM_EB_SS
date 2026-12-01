@@ -159,13 +159,18 @@ class ACCController:
         setpoint_V: float | None = None,
         **kwargs: Any,
     ) -> None:
-        if config is None and (
+        has_overrides = (
             mode is not None
             or flood_duration_ns is not None
             or period_ns is not None
             or setpoint_V is not None
-            or kwargs
-        ):
+            or bool(kwargs)
+        )
+        if config is not None and has_overrides:
+            raise ValueError(
+                "Cannot specify both 'config' and override keyword arguments in ACCController"
+            )
+        if config is None and has_overrides:
             cfg_kwargs: dict[str, Any] = dict(kwargs)
             if mode is not None:
                 cfg_kwargs["mode"] = ACCMode(mode)
@@ -207,14 +212,20 @@ class ACCController:
     def _compute_pid(self, time_ns: float, error_V: float) -> tuple[float, float, float]:
         """Compute PID control output (V), clamped E_ext (V/nm), and clamped V_ret (V) with anti-windup."""
         cfg = self.config
-        dt = 0.0 if self._prev_time_ns is None else max(0.0, float(time_ns) - self._prev_time_ns)
+        t = float(time_ns)
+        if self._prev_time_ns is not None and t < self._prev_time_ns:
+            raise ValueError(
+                f"PID time_ns must be non-decreasing: got {t} < previous {self._prev_time_ns}"
+            )
+        dt = 0.0 if self._prev_time_ns is None else (t - self._prev_time_ns)
         if self._prev_error_V is None or dt <= 0.0:
             deriv = 0.0
         else:
             deriv = (error_V - self._prev_error_V) / dt
 
         # Provisional integral update
-        tentative_integral = self._integral_V_ns + error_V * dt
+        delta_i = error_V * dt
+        tentative_integral = self._integral_V_ns + delta_i
         tentative_integral = max(-cfg.integral_limit_V_ns, min(cfg.integral_limit_V_ns, tentative_integral))
 
         u_tentative = cfg.kp * error_V + cfg.ki * tentative_integral + cfg.kd * deriv
@@ -226,10 +237,12 @@ class ACCController:
         v_sat_high = v_unsat > cfg.V_ret_max_V
         v_sat_low = v_unsat < cfg.V_ret_min_V
 
-        # Anti-windup freeze: do not integrate further into saturation
-        windup_high = (e_sat_high or v_sat_high) and (error_V > 0.0)
-        windup_low = (e_sat_low or v_sat_low) and (error_V < 0.0)
-        if not (windup_high or windup_low):
+        # Anti-windup freeze: account for signed gain * ki * error_V polarity on each channel
+        e_push = cfg.E_ext_gain_V_nm_per_V * cfg.ki * delta_i
+        v_push = cfg.V_ret_gain_V_per_V * cfg.ki * delta_i
+        windup_e = (e_sat_high and e_push > 0.0) or (e_sat_low and e_push < 0.0)
+        windup_v = (v_sat_high and v_push > 0.0) or (v_sat_low and v_push < 0.0)
+        if not (windup_e or windup_v):
             self._integral_V_ns = tentative_integral
 
         u_out = cfg.kp * error_V + cfg.ki * self._integral_V_ns + cfg.kd * deriv
@@ -237,7 +250,7 @@ class ACCController:
         v_clamped = max(cfg.V_ret_min_V, min(cfg.V_ret_max_V, cfg.nominal_V_ret_V + cfg.V_ret_gain_V_per_V * u_out))
 
         self._prev_error_V = error_V
-        self._prev_time_ns = float(time_ns)
+        self._prev_time_ns = t
         return float(u_out), float(e_clamped), float(v_clamped)
 
     def _evaluate_flood(

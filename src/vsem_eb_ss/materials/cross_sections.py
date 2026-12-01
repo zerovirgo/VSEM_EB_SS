@@ -111,16 +111,52 @@ class MaterialCrossSections:
         self.e_min_eV = float(e_min_eV)
         self.e_max_eV = float(e_max_eV)
 
+        if self.n_energy_grid < 2:
+            raise ValueError(f"n_energy_grid must be >= 2, got {self.n_energy_grid}")
+        if self.n_omega_grid < 2:
+            raise ValueError(f"n_omega_grid must be >= 2, got {self.n_omega_grid}")
+        if (
+            not math.isfinite(self.e_min_eV)
+            or not math.isfinite(self.e_max_eV)
+            or self.e_min_eV <= 0.0
+            or self.e_min_eV >= self.e_max_eV
+        ):
+            raise ValueError(
+                f"Expected finite 0 < e_min_eV < e_max_eV, got ({self.e_min_eV}, {self.e_max_eV})"
+            )
+
         # Element densities (nm^-3) and atomic numbers for elastic & inner-shell Bragg additivity
         elem_dens = material.element_number_densities_nm3()
-        self._elem_symbols: tuple[str, ...] = tuple(elem_dens.keys())
-        self._elem_Z: np.ndarray = np.array(
-            [float(get_element(sym).Z) for sym in self._elem_symbols], dtype=np.float64
-        )
-        self._elem_n_nm3: np.ndarray = np.array(
-            [elem_dens[sym] for sym in self._elem_symbols], dtype=np.float64
-        )
-        self._elem_n_map: dict[str, float] = dict(elem_dens)
+        if elem_dens:
+            self._elem_symbols: tuple[str, ...] = tuple(elem_dens.keys())
+            self._elem_Z: np.ndarray = np.array(
+                [float(get_element(sym).Z) for sym in self._elem_symbols], dtype=np.float64
+            )
+            self._elem_n_nm3: np.ndarray = np.array(
+                [elem_dens[sym] for sym in self._elem_symbols], dtype=np.float64
+            )
+            self._elem_n_map: dict[str, float] = dict(elem_dens)
+        elif (
+            material.category != MaterialCategory.VACUUM
+            and material.Z_eff > 0.0
+            and material.number_density_nm3() > 0.0
+        ):
+            n_at = float(material.number_density_nm3())
+            self._elem_symbols = (material.name,)
+            self._elem_Z = np.array([float(material.Z_eff)], dtype=np.float64)
+            self._elem_n_nm3 = np.array([n_at], dtype=np.float64)
+            self._elem_n_map = {material.name: n_at}
+            z_round = int(round(material.Z_eff))
+            if abs(material.Z_eff - z_round) < 1.0e-6 and z_round >= 1:
+                try:
+                    self._elem_n_map[get_element(z_round).symbol] = n_at
+                except KeyError:
+                    pass
+        else:
+            self._elem_symbols = ()
+            self._elem_Z = np.array([], dtype=np.float64)
+            self._elem_n_nm3 = np.array([], dtype=np.float64)
+            self._elem_n_map = {}
 
         # Precompute Drude-Lindhard / FPA inelastic IMFP & energy-loss CDF lookup tables
         self.energy_grid_eV: np.ndarray = np.geomspace(
@@ -199,6 +235,8 @@ class MaterialCrossSections:
     # --- Individual Inverse MFPs (nm^-1) ---
     def elastic_inv_mfp_nm_inv(self, energy_eV: float) -> float:
         """Total Mott-corrected elastic inverse MFP in nm^-1."""
+        if not math.isfinite(energy_eV):
+            raise ValueError(f"energy_eV must be finite, got {energy_eV}")
         if energy_eV <= 1.0e-6 or self._elem_Z.size == 0:
             return 0.0
         total = 0.0
@@ -208,6 +246,8 @@ class MaterialCrossSections:
 
     def inelastic_inv_mfp_nm_inv(self, energy_eV: float) -> float:
         """Dielectric FPA/Mermin-inspired inelastic inverse MFP in nm^-1."""
+        if not math.isfinite(energy_eV):
+            raise ValueError(f"energy_eV must be finite, got {energy_eV}")
         mat = self.material
         if mat.category == MaterialCategory.VACUUM or mat.plasmon_energy_eV <= 0.0:
             return 0.0
@@ -235,6 +275,8 @@ class MaterialCrossSections:
 
     def inner_shell_inv_mfp_nm_inv(self, energy_eV: float) -> float:
         """Total Gryzinski inner-shell ionization inverse MFP in nm^-1."""
+        if not math.isfinite(energy_eV):
+            raise ValueError(f"energy_eV must be finite, got {energy_eV}")
         if energy_eV <= 0.0 or not self.material.inner_shells:
             return 0.0
         total = 0.0
@@ -250,6 +292,10 @@ class MaterialCrossSections:
         self, energy_eV: float, temperature_K: float = 300.0
     ) -> float:
         """Schreiber-Fitting deformation-potential acoustic phonon inverse MFP in nm^-1."""
+        if not math.isfinite(energy_eV):
+            raise ValueError(f"energy_eV must be finite, got {energy_eV}")
+        if not math.isfinite(temperature_K) or temperature_K <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
         mat = self.material
         if (
             mat.category == MaterialCategory.VACUUM
@@ -289,6 +335,10 @@ class MaterialCrossSections:
         self, energy_eV: float, temperature_K: float = 300.0
     ) -> tuple[float, float]:
         """Fröhlich LO phonon (emission_inv_mfp, absorption_inv_mfp) in nm^-1."""
+        if not math.isfinite(energy_eV):
+            raise ValueError(f"energy_eV must be finite, got {energy_eV}")
+        if not math.isfinite(temperature_K) or temperature_K <= 0.0:
+            raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K}")
         mat = self.material
         if (
             mat.category == MaterialCategory.VACUUM
@@ -330,6 +380,8 @@ class MaterialCrossSections:
 
     def polaron_inv_mfp_nm_inv(self, energy_eV: float) -> float:
         """Polaron self-trapping inverse MFP in nm^-1 (polar insulators only)."""
+        if not math.isfinite(energy_eV):
+            raise ValueError(f"energy_eV must be finite, got {energy_eV}")
         mat = self.material
         if (
             mat.category != MaterialCategory.INSULATOR
@@ -457,8 +509,8 @@ class MaterialCrossSections:
         b_val = ratio * ratio
         if not math.isfinite(b_val) or b_val > 1.0e100:
             return 1.0 - 2.0 * u
-        b_pow = b_val**u
-        cos_th = ((energy_eV + new_energy_eV) / (2.0 * sq_e * sq_ep)) * (1.0 - b_pow) + b_pow
+        b_pow_m1 = math.expm1(u * math.log(b_val))
+        cos_th = 1.0 - ((diff * diff) / (2.0 * sq_e * sq_ep)) * b_pow_m1
         if not math.isfinite(cos_th):
             return 1.0 - 2.0 * u
         return max(-1.0, min(1.0, cos_th))

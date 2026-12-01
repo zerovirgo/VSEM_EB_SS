@@ -19,7 +19,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,11 @@ class Finding:
     path: str
     location: str
     snippet: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _redact_text(self.path))
+        object.__setattr__(self, "location", _redact_text(self.location))
+        object.__setattr__(self, "snippet", _redact_text(self.snippet))
 
 
 # Detection rules constructed to be immune to self-matching.
@@ -44,7 +49,7 @@ SECRET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("AWS_ACCESS_KEY", re.compile(r"\bAKI[A][0-9A-Z]{16}\b")),
     (
         "PRIVATE_KEY_HEADER",
-        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KE[Y]-----"),
+        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KE[Y]-----"),
     ),
     (
         "AUTH_HEADER",
@@ -64,22 +69,78 @@ def _redact(match_text: str) -> str:
     return f"{match_text[:4]}***"
 
 
+def _redact_text(text: str) -> str:
+    """Redact every SECRET_RULES match in text, including multiple or overlapping matches."""
+    current = text
+    while True:
+        spans: list[tuple[int, int]] = []
+        for _rule_id, pattern in SECRET_RULES:
+            for match in pattern.finditer(current):
+                spans.append((match.start(), match.end()))
+        if not spans:
+            return current
+        spans.sort()
+        merged: list[tuple[int, int]] = []
+        cur_start, cur_end = spans[0]
+        for start, end in spans[1:]:
+            if start <= cur_end:
+                if end > cur_end:
+                    cur_end = end
+            else:
+                merged.append((cur_start, cur_end))
+                cur_start, cur_end = start, end
+        merged.append((cur_start, cur_end))
+        parts: list[str] = []
+        pos = 0
+        for start, end in merged:
+            parts.append(current[pos:start])
+            parts.append(_redact(current[start:end]))
+            pos = end
+        parts.append(current[pos:])
+        updated = "".join(parts)
+        if updated == current or len(updated) >= len(current):
+            return updated
+        current = updated
+
+
+def _redact_key(key: Any) -> str:
+    """Sanitize a dict key for location reporting without leaking secrets or line breaks."""
+    return _redact_text(str(key)).replace("\r", "\\r").replace("\n", "\\n")
+
+
 def scan_text(text: str, path: str, location_prefix: str = "") -> list[Finding]:
     """Scan a string line-by-line against all secret detection rules."""
     findings: list[Finding] = []
+    safe_path = _redact_text(path)
+    safe_prefix = _redact_text(location_prefix) if location_prefix else ""
     for line_no, line in enumerate(text.splitlines(), start=1):
         for rule_id, pattern in SECRET_RULES:
             for match in pattern.finditer(line):
-                loc = f"{location_prefix}:{line_no}" if location_prefix else f"line:{line_no}"
+                loc = f"{safe_prefix}:{line_no}" if safe_prefix else f"line:{line_no}"
                 findings.append(
                     Finding(
                         rule_id=rule_id,
-                        path=path,
+                        path=safe_path,
                         location=loc,
                         snippet=_redact(match.group(0)),
                     )
                 )
     return findings
+
+
+def _scan_dict_entry(
+    key: Any,
+    item: Any,
+    path: str,
+    location_prefix: str,
+    findings: list[Finding],
+) -> None:
+    """Scan a JSON dict key and its value using a strictly redacted location path."""
+    safe_key = _redact_key(key)
+    sub_loc = f"{location_prefix}.{safe_key}" if location_prefix else safe_key
+    if isinstance(key, str):
+        findings.extend(scan_text(key, path, location_prefix=f"{sub_loc}.<key>"))
+    _scan_json_value(item, path, sub_loc, findings)
 
 
 def _scan_json_value(
@@ -88,7 +149,7 @@ def _scan_json_value(
     location_prefix: str,
     findings: list[Finding],
 ) -> None:
-    """Recursively scan string values in notebook metadata or outputs."""
+    """Recursively scan string values and dict keys in notebook metadata or outputs."""
     if isinstance(value, str):
         findings.extend(scan_text(value, path, location_prefix=location_prefix))
     elif isinstance(value, list):
@@ -96,16 +157,61 @@ def _scan_json_value(
             joined = "".join(value)
             findings.extend(scan_text(joined, path, location_prefix=location_prefix))
         else:
+            str_buf: list[str] = []
+            run_start: int | None = None
             for idx, item in enumerate(value):
-                _scan_json_value(item, path, f"{location_prefix}[{idx}]", findings)
+                if isinstance(item, str):
+                    if run_start is None:
+                        run_start = idx
+                    str_buf.append(item)
+                else:
+                    if str_buf and run_start is not None:
+                        run_loc = (
+                            f"{location_prefix}[{run_start}]"
+                            if len(str_buf) == 1
+                            else f"{location_prefix}[{run_start}:{idx}]"
+                        )
+                        findings.extend(
+                            scan_text("".join(str_buf), path, location_prefix=run_loc)
+                        )
+                        str_buf = []
+                        run_start = None
+                    _scan_json_value(item, path, f"{location_prefix}[{idx}]", findings)
+            if str_buf and run_start is not None:
+                run_loc = (
+                    f"{location_prefix}[{run_start}]"
+                    if len(str_buf) == 1
+                    else f"{location_prefix}[{run_start}:{len(value)}]"
+                )
+                findings.extend(scan_text("".join(str_buf), path, location_prefix=run_loc))
     elif isinstance(value, dict):
         for key, item in value.items():
-            sub_loc = f"{location_prefix}.{key}" if location_prefix else str(key)
-            _scan_json_value(item, path, sub_loc, findings)
+            _scan_dict_entry(key, item, path, location_prefix, findings)
+
+
+def _join_notebook_source(src: Any) -> str:
+    """Join notebook cell source while preserving word boundaries around non-string items."""
+    if not isinstance(src, list):
+        return str(src)
+    if all(isinstance(item, str) for item in src):
+        return "".join(src)
+    parts: list[str] = []
+    str_buf: list[str] = []
+    for item in src:
+        if isinstance(item, str):
+            str_buf.append(item)
+        else:
+            if str_buf:
+                parts.append("".join(str_buf))
+                str_buf = []
+            parts.append(str(item))
+    if str_buf:
+        parts.append("".join(str_buf))
+    return "\n".join(parts)
 
 
 def scan_notebook(path: Path) -> list[Finding]:
-    """Scan a Jupyter notebook (.ipynb) across metadata, cell sources, and outputs."""
+    """Scan a Jupyter notebook (.ipynb) across metadata, cells, attachments, outputs, and extra keys."""
     try:
         raw_text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -124,31 +230,39 @@ def scan_notebook(path: Path) -> list[Finding]:
     if "metadata" in nb:
         _scan_json_value(nb["metadata"], path_str, "metadata", findings)
 
+    for top_key, top_val in nb.items():
+        if top_key in ("metadata", "cells"):
+            continue
+        _scan_dict_entry(top_key, top_val, path_str, "", findings)
+
     cells = nb.get("cells", [])
     if isinstance(cells, list):
         for idx, cell in enumerate(cells):
             if not isinstance(cell, dict):
+                _scan_json_value(cell, path_str, f"cell[{idx}]", findings)
                 continue
             if "metadata" in cell:
                 _scan_json_value(cell["metadata"], path_str, f"cell[{idx}].metadata", findings)
             if "source" in cell:
                 src = cell["source"]
-                src_text = "".join(src) if isinstance(src, list) else str(src)
+                src_text = _join_notebook_source(src)
                 findings.extend(scan_text(src_text, path_str, location_prefix=f"cell[{idx}].source"))
+            if "attachments" in cell:
+                _scan_json_value(
+                    cell["attachments"], path_str, f"cell[{idx}].attachments", findings
+                )
             outputs = cell.get("outputs", [])
             if isinstance(outputs, list):
                 for oidx, out in enumerate(outputs):
-                    if not isinstance(out, dict):
-                        continue
-                    out_loc = f"cell[{idx}].outputs[{oidx}]"
-                    for field_name in ("text", "data", "traceback", "evalue"):
-                        if field_name in out:
-                            _scan_json_value(
-                                out[field_name],
-                                path_str,
-                                f"{out_loc}.{field_name}",
-                                findings,
-                            )
+                    _scan_json_value(out, path_str, f"cell[{idx}].outputs[{oidx}]", findings)
+            elif outputs is not None:
+                _scan_json_value(outputs, path_str, f"cell[{idx}].outputs", findings)
+            for cell_key, cell_val in cell.items():
+                if cell_key in ("metadata", "source", "attachments", "outputs"):
+                    continue
+                _scan_dict_entry(cell_key, cell_val, path_str, f"cell[{idx}]", findings)
+    elif cells is not None:
+        _scan_json_value(cells, path_str, "cells", findings)
     return findings
 
 
@@ -249,8 +363,15 @@ def _git_list_files(mode: str, repo_root: Path) -> list[Path]:
     return [repo_root / p for p in rel_paths if (repo_root / p).is_file()]
 
 
+class _RedactingArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that redacts any credential patterns from CLI error stderr."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(_redact_text(message))
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _RedactingArgumentParser(
         prog="check_secrets.py",
         description="Scan tracked repository files, staged changes, or paths for leaked credentials.",
     )
@@ -302,7 +423,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             targets = [Path(p) for p in args.paths]
             missing = [str(p) for p in targets if not p.exists()]
             if missing:
-                print(f"Error: path(s) do not exist: {', '.join(missing)}", file=sys.stderr)
+                safe_missing = [_redact_text(p) for p in missing]
+                print(
+                    f"Error: path(s) do not exist: {', '.join(safe_missing)}",
+                    file=sys.stderr,
+                )
                 return 2
             scanned_files, findings = scan_paths(targets, excludes=args.exclude)
         else:
@@ -310,7 +435,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             file_list = _git_list_files(mode, repo_root)
             scanned_files, findings = scan_paths(file_list, excludes=args.exclude)
     except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_redact_text(str(exc))}", file=sys.stderr)
         return 2
 
     if args.json_output:
