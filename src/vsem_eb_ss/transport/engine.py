@@ -16,6 +16,7 @@ Implements Feature #23:
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -23,7 +24,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from vsem_eb_ss.acc.controller import ACCController
+from vsem_eb_ss.acc.controller import ACCAction, ACCController, ACCMode
 from vsem_eb_ss.charging.voltage_contrast import ChargingSolver
 from vsem_eb_ss.core.backend import select_backend
 from vsem_eb_ss.core.constants import (
@@ -40,9 +41,15 @@ from vsem_eb_ss.core.schema import (
     SimVertex,
     TrackFlag,
 )
-from vsem_eb_ss.fields.em_fields import CompositeEMField, EMFieldComponent
+from vsem_eb_ss.fields.em_fields import (
+    CompositeEMField,
+    EMFieldComponent,
+    ExtractorField,
+    RetardingField,
+)
 from vsem_eb_ss.fields.lorentz import LorentzPusher
 from vsem_eb_ss.geometry.navigator import CompiledGeometry, Navigator
+from vsem_eb_ss.geometry.semiconductor import VolumeRole
 from vsem_eb_ss.geometry.volume import GeoManager
 from vsem_eb_ss.transport.kernels_cpu import (
     FLAG_DETECTED,
@@ -176,6 +183,258 @@ def _finalize_track_species(
     return ParticleSpecies(species_hint)
 
 
+_OBSTACLE_ROLES = frozenset(
+    (
+        int(VolumeRole.CHAMBER_WALL),
+        int(VolumeRole.POLE_PIECE),
+        int(VolumeRole.APERTURE),
+        int(VolumeRole.DETECTOR),
+        int(VolumeRole.DETECTOR_HOUSING),
+    )
+)
+
+
+def _analyze_vacuum_gap(
+    compiled: CompiledGeometry,
+    mats: CompiledMaterials,
+) -> tuple[bool, float, list[int], float]:
+    """Return (has_specimen, z_specimen_top_nm, obstacle_node_ids, z_vacuum_ceiling_nm)."""
+    spec_z_maxs: list[float] = []
+    obstacle_nids: list[int] = []
+    for nid in range(1, compiled.n_geo_nodes):
+        is_obs = bool(compiled.node_is_sensitive[nid]) or (
+            int(compiled.node_role[nid]) in _OBSTACLE_ROLES
+        )
+        if is_obs:
+            obstacle_nids.append(nid)
+            continue
+        mid = int(compiled.node_medium_id[nid])
+        if int(compiled.node_role[nid]) == ROLE_SPECIMEN and mats.mat_is_vacuum[mid] == 0:
+            spec_z_maxs.append(float(compiled.node_bbox_max[nid, 2]))
+
+    world_z_max = float(compiled.world_bbox_max[2])
+    if not spec_z_maxs:
+        return False, 0.0, obstacle_nids, world_z_max
+
+    z_spec_top = max(spec_z_maxs)
+    eps = max(float(compiled.epsil_nm) * 10.0, 1.0e-3)
+    z_ceil = world_z_max - eps
+    for k in obstacle_nids:
+        obs_z_min = float(compiled.node_bbox_min[k, 2])
+        if obs_z_min > z_spec_top + eps:
+            # Check if obstacle sits above origin/specimen center
+            if (
+                float(compiled.node_bbox_min[k, 0]) <= 0.0 <= float(compiled.node_bbox_max[k, 0])
+                and float(compiled.node_bbox_min[k, 1]) <= 0.0 <= float(compiled.node_bbox_max[k, 1])
+            ):
+                z_ceil = min(z_ceil, obs_z_min - eps)
+    return True, z_spec_top, obstacle_nids, z_ceil
+
+
+def _project_downward_primary_to_vacuum(
+    pos: np.ndarray,
+    d_vec: np.ndarray,
+    compiled: CompiledGeometry,
+    nav: Navigator,
+    mats: CompiledMaterials,
+    has_specimen: bool,
+    z_specimen_top: float,
+    obstacle_nids: list[int],
+) -> np.ndarray:
+    """Project out-of-world or overhead-obstructed downward primary rays onto unobstructed vacuum.
+
+    Rays already starting in unobstructed vacuum inside the world (and all upward,
+    lateral, or in-solid rays) are returned completely unchanged.
+    """
+    if not has_specimen or float(d_vec[2]) >= -1.0e-6:
+        return pos
+
+    eps = max(float(compiled.epsil_nm) * 10.0, 1.0e-3)
+    if float(pos[2]) <= z_specimen_top + eps:
+        return pos
+
+    def _is_obs(node_id: int) -> bool:
+        return node_id > 0 and (
+            bool(compiled.node_is_sensitive[node_id])
+            or int(compiled.node_role[node_id]) in _OBSTACLE_ROLES
+        )
+
+    world_z_max = float(compiled.world_bbox_max[2])
+    nid, mid = nav.locate_point(pos)
+
+    needs_projection = False
+    if nid < 0:
+        if float(pos[2]) >= world_z_max - eps:
+            needs_projection = True
+    elif nid > 0 and bool(compiled.node_is_sensitive[nid]):
+        needs_projection = True
+    elif mats.mat_is_vacuum[mid] == 1:
+        max_dn = max(1.0, (float(pos[2]) - z_specimen_top) / (-float(d_vec[2])) + 1.0)
+        dist_dn, _, hit_nid, _ = nav.find_next_boundary(pos, d_vec, max_step_nm=max_dn)
+        if hit_nid > 0 and bool(compiled.node_is_sensitive[hit_nid]):
+            z_hit = float(pos[2]) + float(dist_dn) * float(d_vec[2])
+            if z_hit > z_specimen_top + eps:
+                needs_projection = True
+
+    if not needs_projection:
+        return pos
+
+    z_hi = world_z_max - eps
+    for k in obstacle_nids:
+        obs_z_min = float(compiled.node_bbox_min[k, 2])
+        if obs_z_min <= z_specimen_top + eps:
+            continue
+        obs_z_mid = 0.5 * (obs_z_min + float(compiled.node_bbox_max[k, 2]))
+        t_obs = (obs_z_mid - float(pos[2])) / float(d_vec[2])
+        p_obs = pos + t_obs * d_vec
+        if (
+            float(compiled.node_bbox_min[k, 0]) - eps
+            <= float(p_obs[0])
+            <= float(compiled.node_bbox_max[k, 0]) + eps
+            and float(compiled.node_bbox_min[k, 1]) - eps
+            <= float(p_obs[1])
+            <= float(compiled.node_bbox_max[k, 1]) + eps
+        ):
+            z_hi = min(z_hi, obs_z_min - eps)
+
+    gap = z_hi - z_specimen_top
+    if gap <= 2.0 * eps:
+        return pos
+
+    for frac in (0.5, 0.25, 0.1):
+        z_cand = z_specimen_top + frac * gap
+        t_cand = (z_cand - float(pos[2])) / float(d_vec[2])
+        if t_cand <= 0.0:
+            continue
+        p_cand = pos + t_cand * d_vec
+        c_nid, c_mid = nav.locate_point(p_cand)
+        if c_nid < 0 or mats.mat_is_vacuum[c_mid] != 1:
+            continue
+        max_chk = max(1.0, (z_cand - z_specimen_top) / (-float(d_vec[2])) + 1.0)
+        d_chk, _, h_nid, _ = nav.find_next_boundary(p_cand, d_vec, max_step_nm=max_chk)
+        if h_nid > 0 and _is_obs(h_nid):
+            z_hit = float(p_cand[2]) + float(d_chk) * float(d_vec[2])
+            if z_hit > z_specimen_top + eps:
+                continue
+        return p_cand
+
+    return pos
+
+
+def _apply_acc_neutralization(
+    charging_solver: ChargingSolver,
+    acc_controller: ACCController,
+    action: ACCAction,
+    phi_3d: np.ndarray,
+    dt_chunk_ns: float,
+) -> np.ndarray:
+    """Apply physically self-limiting, spatially distributed ACC surface neutralization.
+
+    Neutralizes only active non-Dirichlet, non-vacuum cells (and floating conductors)
+    whose potential and net charge density oppose ``target_surface_potential_V``,
+    preventing overshoot past the setpoint and immediately updating the 3D potential.
+    """
+    cfg = acc_controller.config
+    if cfg.mode == ACCMode.OFF:
+        return phi_3d
+
+    target_v = float(cfg.target_surface_potential_V)
+    tm = charging_solver.transport_model
+    ps = charging_solver.poisson_solver
+    active = (~tm._is_vacuum) & (~ps.dirichlet_mask)
+    rho = tm.net_charge_density_e_nm3()
+    cell_vol = float(charging_solver.grid.cell_volume_nm3)
+    flt_pots = charging_solver.get_floating_potentials()
+
+    alpha_pos = 0.0  # neutralizes positive excess charge (phi > target_v, rho > 0)
+    alpha_neg = 0.0  # neutralizes negative excess charge (phi < target_v, rho < 0)
+
+    if action.flood_on and action.flood_current_pA > 0.0:
+        q_budget_e = float(action.flood_current_pA) * dt_chunk_ns * E_PER_PA_NS
+        if action.flood_species == "electron":
+            pos_mask = active & (phi_3d > target_v) & (rho > 0.0)
+            q_ex_tot = float(np.sum(rho[pos_mask]) * cell_vol)
+            q_ex_tot += sum(
+                q_f
+                for fid, q_f in charging_solver.floating_charges_e.items()
+                if q_f > 0.0 and flt_pots.get(fid, 0.0) > target_v
+            )
+            if q_ex_tot > 1.0e-12:
+                alpha_pos = max(alpha_pos, min(0.95, q_budget_e / q_ex_tot))
+        elif action.flood_species == "ion":
+            neg_mask = active & (phi_3d < target_v) & (rho < 0.0)
+            q_ex_tot = float(np.sum(-rho[neg_mask]) * cell_vol)
+            q_ex_tot += sum(
+                -q_f
+                for fid, q_f in charging_solver.floating_charges_e.items()
+                if q_f < 0.0 and flt_pots.get(fid, 0.0) < target_v
+            )
+            if q_ex_tot > 1.0e-12:
+                alpha_neg = max(alpha_neg, min(0.95, q_budget_e / q_ex_tot))
+
+    if cfg.mode == ACCMode.INTERLEAVED_BIAS and action.phase_name == "suppressor":
+        tau_acc = max(0.5 * float(cfg.frame_period_ns), 1.0)
+        alpha_ib = min(0.85, 1.0 - math.exp(-dt_chunk_ns / tau_acc))
+        alpha_pos = max(alpha_pos, alpha_ib)
+        alpha_neg = max(alpha_neg, alpha_ib)
+
+    if cfg.mode in (ACCMode.PID, ACCMode.HYBRID):
+        v_span = max(abs(float(cfg.V_ret_max_V) - float(cfg.V_ret_min_V)), 10.0)
+        u_pid = float(action.pid_output_V)
+        u_mag = min(abs(u_pid), v_span)
+        if u_mag > 1.0e-9:
+            alpha_pid = min(0.85, 1.0 - math.exp(-(u_mag / 2.0) * (dt_chunk_ns / 100.0)))
+            if u_pid > 0.0:
+                alpha_neg = max(alpha_neg, alpha_pid)
+            else:
+                alpha_pos = max(alpha_pos, alpha_pid)
+
+    if alpha_pos <= 0.0 and alpha_neg <= 0.0:
+        return phi_3d
+
+    modified = False
+    if alpha_neg > 0.0:
+        neg_mask = active & (phi_3d < target_v) & (rho < 0.0)
+        n_tot = tm.n_free + tm.n_trapped
+        valid_neg = neg_mask & (n_tot > 1.0e-30)
+        if np.any(valid_neg):
+            q_ex = -rho[valid_neg]
+            scale = np.clip(1.0 - alpha_neg * (q_ex / n_tot[valid_neg]), 0.0, 1.0)
+            tm.n_free[valid_neg] *= scale
+            tm.n_trapped[valid_neg] *= scale
+            modified = True
+        for fid, q_f in list(charging_solver.floating_charges_e.items()):
+            if q_f < 0.0 and flt_pots.get(fid, 0.0) < target_v:
+                charging_solver.floating_charges_e[fid] = q_f * (1.0 - alpha_neg)
+                modified = True
+
+    if alpha_pos > 0.0:
+        pos_mask = active & (phi_3d > target_v) & (rho > 0.0)
+        p_tot = tm.p_free + tm.p_trapped
+        valid_pos = pos_mask & (p_tot > 1.0e-30)
+        if np.any(valid_pos):
+            q_ex = rho[valid_pos]
+            scale = np.clip(1.0 - alpha_pos * (q_ex / p_tot[valid_pos]), 0.0, 1.0)
+            tm.p_free[valid_pos] *= scale
+            tm.p_trapped[valid_pos] *= scale
+            modified = True
+        for fid, q_f in list(charging_solver.floating_charges_e.items()):
+            if q_f > 0.0 and flt_pots.get(fid, 0.0) > target_v:
+                charging_solver.floating_charges_e[fid] = q_f * (1.0 - alpha_pos)
+                modified = True
+
+    if not modified:
+        return phi_3d
+
+    phi_updated = ps.solve(
+        tm.net_charge_density_e_nm3(),
+        floating_charges_e=charging_solver.floating_charges_e,
+    )
+    if charging_solver._charging_field is not None:
+        charging_solver._charging_field.update_potential(phi_updated)
+    return phi_updated
+
+
 class TransportEngine:
     """Coupled wavefront Monte Carlo + Lorentz EM + Dynamic Charging/ACC orchestrator."""
 
@@ -230,19 +489,59 @@ class TransportEngine:
         self,
         em_field: CompositeEMField | EMFieldComponent | None,
         charging_solver: ChargingSolver | None,
+        acc_controller: ACCController | None = None,
+        z_spec_top_nm: float = 0.0,
+        z_vacuum_top_nm: float = 200.0,
     ) -> CompositeEMField | None:
-        if em_field is None and charging_solver is None:
+        acc_active = acc_controller is not None and acc_controller.config.mode != ACCMode.OFF
+        if em_field is None and charging_solver is None and not acc_active:
             return None
-        if em_field is None:
-            assert charging_solver is not None
-            return CompositeEMField([charging_solver.as_charging_field()])
+
         if isinstance(em_field, CompositeEMField):
-            composite = em_field
+            raw_components: list[EMFieldComponent] = list(em_field.components)
+        elif em_field is not None:
+            raw_components = [em_field]
         else:
-            composite = CompositeEMField([em_field])
-        if charging_solver is not None:
-            if composite.get_component("charging_grid") is None:
-                composite.add_component(charging_solver.as_charging_field("charging_grid"))
+            raw_components = []
+
+        # Clone mutable ACC-actuated components so caller-owned EM fields are never mutated
+        # in-place (avoiding deep-copying large read-only GridPotentialField 3D arrays).
+        base_components: list[EMFieldComponent] = [
+            copy.copy(c) if isinstance(c, (ExtractorField, RetardingField)) else c
+            for c in raw_components
+        ]
+
+        composite = CompositeEMField(base_components)
+        if charging_solver is not None and composite.get_component("charging_grid") is None:
+            composite.add_component(charging_solver.as_charging_field("charging_grid"))
+
+        if acc_active:
+            assert acc_controller is not None
+            z_lo = float(z_spec_top_nm)
+            z_hi = max(float(z_vacuum_top_nm), z_lo + 10.0)
+            if not any(isinstance(c, ExtractorField) for c in composite.components):
+                composite.add_component(
+                    ExtractorField(
+                        E_ext_V_nm=acc_controller.config.nominal_E_ext_V_nm,
+                        z_min_nm=z_lo,
+                        z_max_nm=z_hi,
+                        name="acc_extractor",
+                    )
+                )
+            if not any(
+                isinstance(c, RetardingField) and getattr(c, "name", "") != "specimen_bias"
+                for c in composite.components
+            ):
+                composite.add_component(
+                    RetardingField(
+                        z_min_nm=z_lo,
+                        z_max_nm=z_hi,
+                        V_bottom_V=0.0,
+                        V_top_V=acc_controller.config.nominal_V_ret_V,
+                        name="acc_retarding",
+                    )
+                )
+
         return composite
 
     def _step_vacuum_lorentz(
@@ -488,7 +787,25 @@ class TransportEngine:
                 },
             )
 
-        composite_field = self._resolve_em_field(em_field, charging_solver)
+        # Auto-sync unconfigured standalone ChargingSolver to compiled geometry
+        if (
+            charging_solver is not None
+            and getattr(charging_solver, "_standalone_mode", False)
+            and np.all(charging_solver.transport_model.material_id_grid == 0)
+            and np.all(charging_solver.poisson_solver.eps_r == 1.0)
+            and not charging_solver.poisson_solver._floating_id_to_dof
+        ):
+            charging_solver.sync_from_geometry(compiled, nav)
+
+        has_specimen, z_spec_top, obstacle_nids, z_vac_ceil = _analyze_vacuum_gap(compiled, mats)
+
+        composite_field = self._resolve_em_field(
+            em_field,
+            charging_solver,
+            acc_controller=acc_controller,
+            z_spec_top_nm=z_spec_top,
+            z_vacuum_top_nm=z_vac_ceil,
+        )
         use_vacuum_em = composite_field is not None
         pusher = (
             LorentzPusher(
@@ -598,45 +915,30 @@ class TransportEngine:
             dt_chunk = max(t_end - t_start, float(chunk[0].dwell_time_ns), 1.0e-3)
 
             # ACC phase step at start of chunk
+            chunk_acc_action: ACCAction | None = None
             if acc_controller is not None:
-                v_surf = (
-                    float(np.mean(charging_solver.surface_potential_map_V()))
-                    if charging_solver is not None
-                    else 0.0
-                )
-                action = acc_controller.step_phase(
+                if charging_solver is not None:
+                    surf_map = charging_solver.surface_potential_map_V()
+                    v_surf = (
+                        float(surf_map.flat[int(np.argmax(np.abs(surf_map)))])
+                        if surf_map.size > 0
+                        else 0.0
+                    )
+                else:
+                    v_surf = 0.0
+                chunk_acc_action = acc_controller.step_phase(
                     time_ns=t_start, current_surface_potential_V=v_surf
                 )
-                if composite_field is not None:
-                    ACCController.apply_to_field(action, composite_field)
-                if (
-                    action.flood_on
-                    and charging_solver is not None
-                    and action.flood_current_pA > 0.0
-                ):
-                    q_flood = action.flood_current_pA * dt_chunk * E_PER_PA_NS
-                    if action.flood_species == "electron":
-                        q_flood = -q_flood
-                    elif action.flood_species != "ion":
-                        q_flood = 0.0
-                    if q_flood != 0.0:
-                        g = charging_solver.grid
-                        cx = g.origin_nm[0] + 0.5 * g.shape[0] * g.spacing_nm[0]
-                        cy = g.origin_nm[1] + 0.5 * g.shape[1] * g.spacing_nm[1]
-                        charging_solver.deposit_charge(
-                            np.array([cx, cy, 0.0], dtype=np.float64),
-                            charge_e=q_flood,
-                            energy_dep_eV=0.0,
-                            dt_ns=dt_chunk,
-                        )
+                if composite_field is not None and acc_controller.config.mode != ACCMode.OFF:
+                    ACCController.apply_to_field(chunk_acc_action, composite_field)
                 acc_history.append(
                     {
                         "time_ns": t_start,
                         "surface_potential_V": v_surf,
-                        "phase_name": action.phase_name,
-                        "flood_on": bool(action.flood_on),
-                        "E_ext_V_nm": float(action.E_ext_V_nm),
-                        "V_ret_V": float(action.V_ret_V),
+                        "phase_name": chunk_acc_action.phase_name,
+                        "flood_on": bool(chunk_acc_action.flood_on),
+                        "E_ext_V_nm": float(chunk_acc_action.E_ext_V_nm),
+                        "V_ret_V": float(chunk_acc_action.V_ret_V),
                     }
                 )
 
@@ -653,6 +955,17 @@ class TransportEngine:
                     d_vec = d_vec / d_norm
                 else:
                     d_vec = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+                pos = _project_downward_primary_to_vacuum(
+                    pos,
+                    d_vec,
+                    compiled,
+                    nav,
+                    mats,
+                    has_specimen,
+                    z_spec_top,
+                    obstacle_nids,
+                )
 
                 nid, mid = nav.locate_point(pos)
                 if nid < 0:
@@ -886,6 +1199,14 @@ class TransportEngine:
                 last_phi_3d = charging_solver.update_fields(
                     dt_ns=dt_chunk, temperature_K=temperature_K
                 )
+                if acc_controller is not None and chunk_acc_action is not None:
+                    last_phi_3d = _apply_acc_neutralization(
+                        charging_solver,
+                        acc_controller,
+                        chunk_acc_action,
+                        last_phi_3d,
+                        dt_chunk_ns=dt_chunk,
+                    )
 
         # Build charging state summary if charging solver was active
         charging_state: dict[str, Any] | None = None
@@ -894,9 +1215,11 @@ class TransportEngine:
                 last_phi_3d = charging_solver.update_fields(
                     dt_ns=1.0e-3, temperature_K=temperature_K
                 )
+            surf_map = charging_solver.surface_potential_map_V()
             charging_state = {
                 "potential_3d_V": last_phi_3d.copy(),
-                "surface_potential_map_V": charging_solver.surface_potential_map_V().copy(),
+                "surface_potential_V": surf_map.copy(),
+                "surface_potential_map_V": surf_map.copy(),
                 "floating_potentials_V": charging_solver.get_floating_potentials(),
                 "net_charge_density_e_nm3": (
                     charging_solver.transport_model.net_charge_density_e_nm3().copy()

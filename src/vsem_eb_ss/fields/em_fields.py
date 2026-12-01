@@ -879,11 +879,36 @@ class GridPotentialEField(EMFieldComponent):
 class CompositeEMField:
     """Linear superposition of arbitrary 3D electromagnetic field components."""
 
-    def __init__(self, components: list[EMFieldComponent] | None = None) -> None:
+    def __init__(
+        self,
+        components: list[EMFieldComponent] | None = None,
+        specimen_bias_V: float = 0.0,
+        specimen_bias_gap_nm: float = 100.0,
+    ) -> None:
+        bias_v = float(specimen_bias_V)
+        gap_nm = float(specimen_bias_gap_nm)
+        if not math.isfinite(bias_v):
+            raise ValueError(f"specimen_bias_V must be finite, got {specimen_bias_V}")
+        if not math.isfinite(gap_nm) or gap_nm <= 0.0:
+            raise ValueError(
+                f"specimen_bias_gap_nm must be finite and > 0, got {specimen_bias_gap_nm}"
+            )
+        self.specimen_bias_V: float = bias_v
+        self.specimen_bias_gap_nm: float = gap_nm
         self._components: list[EMFieldComponent] = []
         if components:
             for comp in components:
                 self.add_component(comp)
+        if self.specimen_bias_V != 0.0 and self.get_component("specimen_bias") is None:
+            self.add_component(
+                RetardingField(
+                    z_min_nm=0.0,
+                    z_max_nm=self.specimen_bias_gap_nm,
+                    V_bottom_V=self.specimen_bias_V,
+                    V_top_V=0.0,
+                    name="specimen_bias",
+                )
+            )
 
     @property
     def components(self) -> tuple[EMFieldComponent, ...]:

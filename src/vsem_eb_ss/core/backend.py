@@ -65,6 +65,8 @@ def select_backend(requested: str = "auto") -> str:
     if req == "cuda":
         if is_cuda_available():
             return "cuda"
+        if is_cudasim_enabled():
+            return "cudasim"
         raise RuntimeError("CUDA backend requested, but no physical CUDA GPU is available.")
     if req == "cudasim":
         if is_cudasim_enabled():

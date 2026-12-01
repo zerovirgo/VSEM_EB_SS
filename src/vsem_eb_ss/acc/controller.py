@@ -354,5 +354,5 @@ class ACCController:
         for comp in em_field.components:
             if isinstance(comp, ExtractorField):
                 comp.set_extractor_strength(action.E_ext_V_nm)
-            elif isinstance(comp, RetardingField):
+            elif isinstance(comp, RetardingField) and getattr(comp, "name", "") != "specimen_bias":
                 comp.set_retarding_voltage(action.V_ret_V)

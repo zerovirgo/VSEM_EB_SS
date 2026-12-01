@@ -15,7 +15,7 @@ from vsem_eb_ss.core.constants import (
     POOLE_FRENKEL_CONST_EV_SQRT_NM_V,
 )
 from vsem_eb_ss.fields.em_fields import GridPotentialEField
-from vsem_eb_ss.geometry.navigator import Navigator
+from vsem_eb_ss.geometry.navigator import CompiledGeometry, Navigator
 from vsem_eb_ss.geometry.volume import GeoManager
 from vsem_eb_ss.materials import VACUUM, GeoMaterial, MaterialCategory, get_material
 
@@ -347,6 +347,91 @@ class ChargingSolver:
         self.floating_charges_e.setdefault(fid, 0.0)
         self._conductor_masks[fid] = mask_b.copy()
         return fid
+
+    def sync_from_geometry(
+        self,
+        compiled: CompiledGeometry,
+        nav: Navigator | None = None,
+    ) -> None:
+        """Populate permittivity, materials, and conductor BCs from compiled geometry.
+
+        Preserves existing outer Dirichlet boundary faces, user-configured floating
+        conductors, and any custom ``breakdown_field_V_nm`` override.
+        """
+        navigator = nav if nav is not None else Navigator(compiled)
+        nx, ny, nz = self.grid.shape
+        x, y, z = self.grid.cell_centers()
+        xx, yy, zz = np.meshgrid(x, y, z, indexing="ij")
+        pts = np.stack([xx.ravel(), yy.ravel(), zz.ravel()], axis=-1)
+
+        node_ids_flat, med_ids_flat = navigator.locate_points_batch(pts)
+        node_ids = node_ids_flat.reshape((nx, ny, nz))
+        med_ids = med_ids_flat.reshape((nx, ny, nz))
+
+        eps_r = np.ones((nx, ny, nz), dtype=np.float64)
+        material_map: dict[int, GeoMaterial] = {}
+        for mid, med in compiled.medium_map.items():
+            material_map[int(mid)] = med.material
+            mask_m = med_ids == int(mid)
+            if np.any(mask_m):
+                eps_r[mask_m] = max(float(med.material.eps_r_static), 1.0)
+        if np.any(node_ids < 0):
+            material_map.setdefault(-1, VACUUM)
+            med_ids = np.where(node_ids < 0, -1, med_ids)
+
+        dirichlet_mask = self.poisson_solver.dirichlet_mask.copy()
+        dirichlet_values_V = self.poisson_solver.dirichlet_values_V.copy()
+        floating_id_grid = self.poisson_solver.floating_id_grid.copy()
+        conductor_masks: dict[int, np.ndarray] = dict(self._conductor_masks)
+        conductor_id_by_name: dict[str, int] = dict(self._conductor_id_by_name)
+
+        unique_nids = np.unique(node_ids)
+        for nid_np in unique_nids:
+            nid = int(nid_np)
+            if nid < 0 or nid >= compiled.n_geo_nodes:
+                continue
+            mid = int(compiled.node_medium_id[nid])
+            med = compiled.medium_map.get(mid)
+            if med is None or med.material.category == MaterialCategory.VACUUM:
+                continue
+
+            mask_n = node_ids == nid
+            is_floating = bool(compiled.node_is_floating[nid])
+            is_conductor = (
+                med.material.category == MaterialCategory.METAL
+                or (not med.charging_enabled and med.material.category != MaterialCategory.VACUUM)
+            )
+
+            if is_floating:
+                floating_id_grid[mask_n] = nid
+                conductor_masks[nid] = mask_n
+                self.floating_charges_e.setdefault(nid, 0.0)
+            elif is_conductor:
+                dirichlet_mask[mask_n] = True
+                dirichlet_values_V[mask_n] = float(compiled.node_bias_voltage_V[nid])
+                conductor_masks[nid] = mask_n
+
+            if is_floating or is_conductor:
+                path = compiled.node_paths[nid]
+                conductor_id_by_name[path] = nid
+                leaf = path.rsplit("/", 1)[-1]
+                conductor_id_by_name.setdefault(leaf, nid)
+                base = leaf.rsplit("_", 1)[0]
+                conductor_id_by_name.setdefault(base, nid)
+
+        self.poisson_solver.eps_r = eps_r
+        self.poisson_solver.dirichlet_mask = dirichlet_mask
+        self.poisson_solver.dirichlet_values_V = dirichlet_values_V
+        self.poisson_solver.floating_id_grid = floating_id_grid
+        self.poisson_solver._build_dof_map()
+
+        self.transport_model.material_id_grid = med_ids.astype(np.int32)
+        self.transport_model.material_map = material_map
+        self.transport_model._refresh_material_properties()
+
+        self._conductor_masks = conductor_masks
+        self._conductor_id_by_name = conductor_id_by_name
+        self._standalone_mode = False
 
     @classmethod
     def from_geometry(

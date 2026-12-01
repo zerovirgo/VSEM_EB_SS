@@ -382,24 +382,30 @@ class GeoMaterial:
             return float(sigma_int + sigma_ric)
 
         # Insulator: dark thermally activated * Poole-Frenkel + RIC + breakdown
-        dark_exp = -(self.trap_energy_eV / (2.0 * K_B_EV_K)) * (1.0 / temp - 1.0 / 300.0)
-        dark_exp = max(-700.0, min(700.0, dark_exp))
-        sigma_dark = self.sigma_0_S_m * math.exp(dark_exp)
-
+        ref_exp = self.trap_energy_eV / (2.0 * K_B_EV_K * 300.0)
+        denom_t = 2.0 * K_B_EV_K * temp
         if e_mag > 0.0 and self.eps_r_inf > 0.0:
             beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(self.eps_r_inf)
             delta_e_pf = min(self.trap_energy_eV, beta_pf * math.sqrt(e_mag))
-            pf_exp = max(0.0, min(40.0, delta_e_pf / (K_B_EV_K * temp)))
-            f_pf = math.exp(pf_exp)
+            pf_raw = delta_e_pf / denom_t
         else:
-            f_pf = 1.0
+            delta_e_pf = 0.0
+            pf_raw = 0.0
+
+        if pf_raw > 40.0:
+            total_exp = ref_exp + (40.0 - self.trap_energy_eV / denom_t)
+        else:
+            e_eff = self.trap_energy_eV - delta_e_pf
+            total_exp = ref_exp - e_eff / denom_t
+        total_exp = max(-700.0, min(700.0, total_exp))
+        sigma_dark_pf = self.sigma_0_S_m * math.exp(total_exp)
 
         sigma_bd = 0.0
         if self.breakdown_field_V_nm > 0.0 and e_mag >= self.breakdown_field_V_nm:
             overdrive = min(10.0, 10.0 * (e_mag / self.breakdown_field_V_nm - 1.0))
             sigma_bd = min(1.0e4, math.exp(overdrive))
 
-        return float(sigma_dark * f_pf + sigma_ric + sigma_bd)
+        return float(sigma_dark_pf + sigma_ric + sigma_bd)
 
     def arrhenius_detrapping_rate_ns_inv(
         self,

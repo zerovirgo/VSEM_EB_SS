@@ -249,7 +249,15 @@ class ChargeTransportModel:
         material: GeoMaterial | None = None,
         trap_depth_eV: float | None = None,
         breakdown_field_V_nm: float | None = None,
+        insulator_drift_mobility_factor: float = 5.0e-3,
     ) -> None:
+        drift_fac = float(insulator_drift_mobility_factor)
+        if not math.isfinite(drift_fac) or drift_fac < 0.0:
+            raise ValueError(
+                "insulator_drift_mobility_factor must be finite and >= 0, "
+                f"got {insulator_drift_mobility_factor}"
+            )
+        self.insulator_drift_mobility_factor: float = drift_fac
         if trap_depth_eV is not None:
             td = float(trap_depth_eV)
             if not math.isfinite(td) or td < 0.0:
@@ -440,15 +448,25 @@ class ChargeTransportModel:
                 sigma[mask] = sigma_int + sigma_ric
                 continue
 
-            # Insulator: dark * PF + RIC + FN + breakdown
+            # Insulator: dark * PF + thermally-activated hopping RIC + FN + breakdown
             sigma_dark = mat.conductivity_S_m(temperature_K=temperature_K, dose_rate_Gy_s=0.0, e_field_V_nm=0.0)
             if mat.eps_r_inf > 0.0:
                 beta_pf = POOLE_FRENKEL_CONST_EV_SQRT_NM_V / math.sqrt(mat.eps_r_inf)
                 delta_e_pf = np.minimum(mat.trap_energy_eV, beta_pf * np.sqrt(e_sub))
-                pf_exp = np.clip(delta_e_pf / (K_B_EV_K * temperature_K), 0.0, 40.0)
+                pf_exp = np.clip(delta_e_pf / (2.0 * K_B_EV_K * temperature_K), 0.0, 40.0)
                 f_pf = np.exp(pf_exp)
             else:
                 f_pf = np.ones_like(e_sub)
+
+            mu_ref = max(float(mat.mobility_cm2_Vs), 1.0e-30)
+            mu_t_cm2_Vs = float(mat.mobility_cm2_Vs_at(temperature_K))
+            mu_ratio = max(0.0, min(1.0e4, mu_t_cm2_Vs / mu_ref))
+            sigma_ric_ins = sigma_ric * mu_ratio
+
+            # Delayed RIC / multiple-trapping hopping conduction from persistent beam-generated e-h pairs
+            mu_m2_Vs = min(mu_t_cm2_Vs * 1.0e-4, 1.0)
+            n_free_m3 = (self.n_free[mask] + self.p_free[mask]) * 1.0e27
+            sigma_free = E_CHARGE_C * n_free_m3 * (self.insulator_drift_mobility_factor * mu_m2_Vs)
 
             # Fowler-Nordheim tunneling conductivity sigma_FN = J_FN / E_SI
             j_fn = fowler_nordheim_current_A_m2(
@@ -466,7 +484,7 @@ class ChargeTransportModel:
                     overdrive = np.minimum(10.0, 10.0 * (e_sub[over] / mat.breakdown_field_V_nm - 1.0))
                     sigma_bd[over] = np.minimum(1.0e4, np.exp(overdrive))
 
-            sigma[mask] = sigma_dark * f_pf + sigma_ric + sigma_fn + sigma_bd
+            sigma[mask] = sigma_dark * f_pf + sigma_ric_ins + sigma_free + sigma_fn + sigma_bd
 
         return sigma
 
@@ -571,12 +589,45 @@ class ChargeTransportModel:
             eff_eps_r=eps_eff,
         )
 
-        # 5. Relax free carrier density according to local Maxwell relaxation factor 1 / (1 + dt / tau)
+        # 5. Relax total net space-charge density according to Maxwell relaxation 1 / (1 + dt / tau):
+        #    d(rho)/dt = -(sigma / eps) * rho  =>  rho_new = rho_old * relax_factor
+        #    Ohmic conduction brings compensating carriers / recombines excess charge without
+        #    destroying screening free carriers or flipping sign.
         tau_ratio = (dt_ns * sigma_global) / (EPSILON_0_E_V_NM * poisson_solver.eps_r)
         relax_factor = 1.0 / (1.0 + tau_ratio)
-        active = (~self._is_vacuum) & (~poisson_solver.dirichlet_mask)
-        self.n_free[active] *= relax_factor[active]
-        self.p_free[active] *= relax_factor[active]
+        decay_frac = 1.0 - relax_factor
+        active = (~self._is_vacuum) & (~poisson_solver.dirichlet_mask) & (decay_frac > 0.0)
+        if np.any(active):
+            rho_cur = self.net_charge_density_e_nm3()
+            neg_mask = active & (rho_cur < 0.0)
+            if np.any(neg_mask):
+                n_tot = self.n_free[neg_mask] + self.n_trapped[neg_mask]
+                valid_n = n_tot > 1.0e-30
+                if np.any(valid_n):
+                    q_ex = -rho_cur[neg_mask]
+                    scale_n = np.ones_like(n_tot)
+                    scale_n[valid_n] = np.clip(
+                        1.0 - decay_frac[neg_mask][valid_n] * (q_ex[valid_n] / n_tot[valid_n]),
+                        0.0,
+                        1.0,
+                    )
+                    self.n_free[neg_mask] *= scale_n
+                    self.n_trapped[neg_mask] *= scale_n
+
+            pos_mask = active & (rho_cur > 0.0)
+            if np.any(pos_mask):
+                p_tot = self.p_free[pos_mask] + self.p_trapped[pos_mask]
+                valid_p = p_tot > 1.0e-30
+                if np.any(valid_p):
+                    q_ex = rho_cur[pos_mask]
+                    scale_p = np.ones_like(p_tot)
+                    scale_p[valid_p] = np.clip(
+                        1.0 - decay_frac[pos_mask][valid_p] * (q_ex[valid_p] / p_tot[valid_p]),
+                        0.0,
+                        1.0,
+                    )
+                    self.p_free[pos_mask] *= scale_p
+                    self.p_trapped[pos_mask] *= scale_p
 
         # 6. Dielectric breakdown clamping: ensure |E| <= E_bd in breakdown-enabled insulators
         eps_bd = eps_eff.copy()
