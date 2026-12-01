@@ -473,6 +473,7 @@ class SegmentedBSEDetector(DetectorBase):
 
         channels["BSE_A_plus_B"] = total_sum
         channels["BSE_SUM"] = total_sum.copy()
+        channels["BSE_COMP"] = total_sum.copy()
         if n_q >= 2:
             channels["BSE_A_minus_B"] = topo_x
             channels["BSE_TOPO_X"] = topo_x.copy()

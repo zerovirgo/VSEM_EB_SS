@@ -207,6 +207,231 @@ class VoltageContrastModel:
         return dv0 * (1.0 - math.exp(-x)) / x
 
 
+def _register_conductor_names(
+    conductor_id_by_name: dict[str, int],
+    compiled: CompiledGeometry,
+    nid: int,
+) -> None:
+    """Register full path, leaf name, and base name aliases for a conductor node."""
+    path = compiled.node_paths[nid]
+    conductor_id_by_name[path] = nid
+    leaf = path.rsplit("/", 1)[-1]
+    conductor_id_by_name.setdefault(leaf, nid)
+    base = leaf.rsplit("_", 1)[0]
+    conductor_id_by_name.setdefault(base, nid)
+
+
+def _apply_floating_subvoxel_fallback(
+    *,
+    grid: Grid3D,
+    compiled: CompiledGeometry,
+    navigator: Navigator,
+    node_ids: np.ndarray,
+    med_ids: np.ndarray,
+    eps_r: np.ndarray,
+    dirichlet_mask: np.ndarray,
+    floating_id_grid: np.ndarray,
+    non_charging_mask: np.ndarray,
+    material_map: dict[int, GeoMaterial],
+    conductor_masks: dict[int, np.ndarray],
+    conductor_id_by_name: dict[str, int],
+    floating_charges_e: dict[int, float] | None = None,
+) -> list[tuple[int, np.ndarray, np.ndarray]]:
+    """Ensure thin floating conductors overlapping the grid are never missed by cell-center sampling.
+
+    For any floating non-vacuum node with zero cell-center hits in ``node_ids`` whose
+    world AABB strictly overlaps ``grid.bounds_nm``, verifies geometry intersection via
+    batched ``navigator.locate_points_batch`` queries inside each overlapping voxel's
+    clipped intersection box. Along straddled sub-voxel axes (where no cell center lies
+    within the node's extent), selects the single maximum-overlap voxel plane to preserve
+    physical conductor thickness/capacitance rather than bloating across adjacent layers.
+    Returns ``[(nid, bmin, bmax), ...]`` for all nodes resolved by this fallback so
+    ``deposit_charge`` can route points inside the exact floating volume without loss.
+    """
+    dom_min, dom_max = grid.bounds_nm
+    sp = np.asarray(grid.spacing_nm, dtype=np.float64)
+    shape = grid.shape
+    centers = grid.cell_centers()
+    sub_fracs = np.array([0.15, 0.5, 0.85], dtype=np.float64)
+    fx, fy, fz = np.meshgrid(sub_fracs, sub_fracs, sub_fracs, indexing="ij")
+    sub_offsets = np.stack([fx.ravel(), fy.ravel(), fz.ravel()], axis=-1)
+    fallback_nodes: list[tuple[int, np.ndarray, np.ndarray]] = []
+
+    def _query_candidates(
+        ax_ranges: tuple[np.ndarray, np.ndarray, np.ndarray],
+        target_nid: int,
+        box_min: np.ndarray,
+        box_max: np.ndarray,
+        axis_resolved: list[bool],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        gix, giy, giz = np.meshgrid(ax_ranges[0], ax_ranges[1], ax_ranges[2], indexing="ij")
+        cand_ix = gix.ravel()
+        cand_iy = giy.ravel()
+        cand_iz = giz.ravel()
+        eligible = (~dirichlet_mask[cand_ix, cand_iy, cand_iz]) & (
+            (floating_id_grid[cand_ix, cand_iy, cand_iz] == 0)
+            | (floating_id_grid[cand_ix, cand_iy, cand_iz] == target_nid)
+        )
+        if not np.any(eligible):
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty, empty
+        cand_ix = cand_ix[eligible]
+        cand_iy = cand_iy[eligible]
+        cand_iz = cand_iz[eligible]
+        cand_ijk = np.stack([cand_ix, cand_iy, cand_iz], axis=-1)
+
+        vox_lo = dom_min + cand_ijk * sp
+        vox_hi = vox_lo + sp
+        c_lo = np.maximum(vox_lo, box_min)
+        c_hi = np.minimum(vox_hi, box_max)
+        valid_ov = np.all(c_hi > c_lo, axis=1)
+        if not np.any(valid_ov):
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty, empty
+        cand_ix = cand_ix[valid_ov]
+        cand_iy = cand_iy[valid_ov]
+        cand_iz = cand_iz[valid_ov]
+        c_lo = c_lo[valid_ov]
+        c_hi = c_hi[valid_ov]
+
+        stage1_pts = np.empty((cand_ix.shape[0], 3), dtype=np.float64)
+        for axis, idx_arr in enumerate((cand_ix, cand_iy, cand_iz)):
+            if axis_resolved[axis]:
+                stage1_pts[:, axis] = centers[axis][idx_arr]
+            else:
+                stage1_pts[:, axis] = 0.5 * (c_lo[:, axis] + c_hi[:, axis])
+
+        loc_nids, _ = navigator.locate_points_batch(stage1_pts)
+        hit = loc_nids == target_nid
+
+        if not np.any(hit):
+            span = c_hi - c_lo
+            sub_pts = (
+                c_lo[:, np.newaxis, :] + sub_offsets[np.newaxis, :, :] * span[:, np.newaxis, :]
+            )
+            sub_nids, _ = navigator.locate_points_batch(sub_pts.reshape(-1, 3))
+            hit = np.any(sub_nids.reshape(cand_ix.shape[0], 27) == target_nid, axis=1)
+
+        return cand_ix[hit], cand_iy[hit], cand_iz[hit]
+
+    for nid in range(compiled.n_geo_nodes):
+        if not bool(compiled.node_is_floating[nid]):
+            continue
+        mid = int(compiled.node_medium_id[nid])
+        med = compiled.medium_map.get(mid)
+        if med is None or med.material.category == MaterialCategory.VACUUM:
+            continue
+        if np.any(node_ids == nid):
+            continue
+
+        bmin = np.asarray(compiled.node_bbox_min[nid], dtype=np.float64)
+        bmax = np.asarray(compiled.node_bbox_max[nid], dtype=np.float64)
+        if not (np.all(np.isfinite(bmin)) and np.all(np.isfinite(bmax))):
+            continue
+        if np.any(bmax <= bmin):
+            continue
+
+        ov_min = np.maximum(bmin, dom_min)
+        ov_max = np.minimum(bmax, dom_max)
+        if np.any(ov_max <= ov_min):
+            continue
+
+        lo_idx: list[int] = []
+        hi_idx: list[int] = []
+        has_center: list[bool] = []
+        best_plane: list[int | None] = []
+        for axis in range(3):
+            i_lo = max(0, int(math.floor((ov_min[axis] - dom_min[axis]) / sp[axis] + 1.0e-12)))
+            i_hi = min(
+                shape[axis] - 1,
+                int(math.ceil((ov_max[axis] - dom_min[axis]) / sp[axis] - 1.0e-12)) - 1,
+            )
+            if i_hi < i_lo:
+                mid_coord = 0.5 * (ov_min[axis] + ov_max[axis])
+                i_mid = max(
+                    0,
+                    min(
+                        shape[axis] - 1,
+                        int(math.floor((mid_coord - dom_min[axis]) / sp[axis])),
+                    ),
+                )
+                i_lo = i_mid
+                i_hi = i_mid
+            lo_idx.append(i_lo)
+            hi_idx.append(i_hi)
+            c_ax = centers[axis]
+            axis_has_center = bool(np.any((c_ax >= ov_min[axis]) & (c_ax <= ov_max[axis])))
+            has_center.append(axis_has_center)
+            if not axis_has_center and i_hi > i_lo:
+                # Pick the single voxel plane with maximum overlap along this straddled axis
+                best_i = i_lo
+                best_ov = -1.0
+                for idx_cand in range(i_lo, i_hi + 1):
+                    v_lo_a = dom_min[axis] + idx_cand * sp[axis]
+                    v_hi_a = v_lo_a + sp[axis]
+                    ov_a = min(v_hi_a, ov_max[axis]) - max(v_lo_a, ov_min[axis])
+                    if ov_a > best_ov:
+                        best_ov = ov_a
+                        best_i = idx_cand
+                best_plane.append(best_i)
+            else:
+                best_plane.append(None)
+
+        # First try maximum-overlap single plane on straddled axes to preserve thickness/capacitance
+        primary_ranges = tuple(
+            np.array([best_plane[a]], dtype=np.int64)
+            if best_plane[a] is not None
+            else np.arange(lo_idx[a], hi_idx[a] + 1, dtype=np.int64)
+            for a in range(3)
+        )
+        hit_ix, hit_iy, hit_iz = _query_candidates(
+            primary_ranges, nid, ov_min, ov_max, has_center
+        )
+
+        # Fallback to full overlapping range if primary plane was blocked (e.g. Dirichlet face)
+        if hit_ix.size == 0 and any(bp is not None for bp in best_plane):
+            full_ranges = tuple(
+                np.arange(lo_idx[a], hi_idx[a] + 1, dtype=np.int64) for a in range(3)
+            )
+            hit_ix, hit_iy, hit_iz = _query_candidates(
+                full_ranges, nid, ov_min, ov_max, has_center
+            )
+
+        if hit_ix.size == 0:
+            continue
+
+        fallback_mask = np.zeros(shape, dtype=bool)
+        fallback_mask[hit_ix, hit_iy, hit_iz] = True
+
+        floating_id_grid[fallback_mask] = nid
+        non_charging_mask[fallback_mask] = False
+        eps_r[fallback_mask] = max(float(med.material.eps_r_static), 1.0)
+        med_ids[fallback_mask] = mid
+        material_map[mid] = med.material
+        conductor_masks[nid] = fallback_mask
+        _register_conductor_names(conductor_id_by_name, compiled, nid)
+        if floating_charges_e is not None:
+            floating_charges_e.setdefault(nid, 0.0)
+        fallback_nodes.append((nid, bmin.copy(), bmax.copy()))
+
+    return fallback_nodes
+
+
+def _collect_floating_node_bboxes(
+    compiled: CompiledGeometry,
+    floating_dofs: Mapping[int, int],
+) -> list[tuple[int, np.ndarray, np.ndarray]]:
+    """Collect world AABBs ``[(nid, bmin, bmax), ...]`` for all registered geometry floating DOFs."""
+    bboxes: list[tuple[int, np.ndarray, np.ndarray]] = []
+    for fid in floating_dofs:
+        if 0 <= fid < compiled.n_geo_nodes and bool(compiled.node_is_floating[fid]):
+            bmin = np.asarray(compiled.node_bbox_min[fid], dtype=np.float64)
+            bmax = np.asarray(compiled.node_bbox_max[fid], dtype=np.float64)
+            if np.all(np.isfinite(bmin)) and np.all(np.isfinite(bmax)) and np.all(bmax > bmin):
+                bboxes.append((int(fid), bmin.copy(), bmax.copy()))
+    return bboxes
+
+
 class ChargingSolver:
     """Unified 3D dynamic charging, PVC/AVC, and EM-field coupling solver."""
 
@@ -298,6 +523,10 @@ class ChargingSolver:
             else {}
         )
         self._charging_field: GridPotentialEField | None = None
+        self._non_charging_mask: np.ndarray = np.zeros(grid.shape, dtype=bool)
+        self._subvoxel_floating_nodes: list[tuple[int, np.ndarray, np.ndarray]] = []
+        self._floating_node_bboxes: list[tuple[int, np.ndarray, np.ndarray]] = []
+        self._navigator: Navigator | None = None
 
     def set_permittivity(self, eps_r: ArrayLike) -> None:
         """Update the 3D relative permittivity grid and refresh dielectric cell flags."""
@@ -384,6 +613,7 @@ class ChargingSolver:
         floating_id_grid = self.poisson_solver.floating_id_grid.copy()
         conductor_masks: dict[int, np.ndarray] = dict(self._conductor_masks)
         conductor_id_by_name: dict[str, int] = dict(self._conductor_id_by_name)
+        non_charging_mask = np.zeros((nx, ny, nz), dtype=bool)
 
         unique_nids = np.unique(node_ids)
         for nid_np in unique_nids:
@@ -397,9 +627,15 @@ class ChargingSolver:
 
             mask_n = node_ids == nid
             is_floating = bool(compiled.node_is_floating[nid])
+            is_non_charging_insulator = (
+                not med.charging_enabled and med.material.category == MaterialCategory.INSULATOR
+            )
             is_conductor = (
                 med.material.category == MaterialCategory.METAL
-                or (not med.charging_enabled and med.material.category != MaterialCategory.VACUUM)
+                or (
+                    not med.charging_enabled
+                    and med.material.category not in (MaterialCategory.VACUUM, MaterialCategory.INSULATOR)
+                )
             )
 
             if is_floating:
@@ -410,14 +646,28 @@ class ChargingSolver:
                 dirichlet_mask[mask_n] = True
                 dirichlet_values_V[mask_n] = float(compiled.node_bias_voltage_V[nid])
                 conductor_masks[nid] = mask_n
+            elif is_non_charging_insulator:
+                non_charging_mask[mask_n] = True
 
             if is_floating or is_conductor:
-                path = compiled.node_paths[nid]
-                conductor_id_by_name[path] = nid
-                leaf = path.rsplit("/", 1)[-1]
-                conductor_id_by_name.setdefault(leaf, nid)
-                base = leaf.rsplit("_", 1)[0]
-                conductor_id_by_name.setdefault(base, nid)
+                _register_conductor_names(conductor_id_by_name, compiled, nid)
+
+        fallback_nodes = _apply_floating_subvoxel_fallback(
+            grid=self.grid,
+            compiled=compiled,
+            navigator=navigator,
+            node_ids=node_ids,
+            med_ids=med_ids,
+            eps_r=eps_r,
+            dirichlet_mask=dirichlet_mask,
+            floating_id_grid=floating_id_grid,
+            non_charging_mask=non_charging_mask,
+            material_map=material_map,
+            conductor_masks=conductor_masks,
+            conductor_id_by_name=conductor_id_by_name,
+            floating_charges_e=self.floating_charges_e,
+        )
+        non_charging_mask[floating_id_grid > 0] = False
 
         self.poisson_solver.eps_r = eps_r
         self.poisson_solver.dirichlet_mask = dirichlet_mask
@@ -431,6 +681,12 @@ class ChargingSolver:
 
         self._conductor_masks = conductor_masks
         self._conductor_id_by_name = conductor_id_by_name
+        self._non_charging_mask = non_charging_mask
+        self._subvoxel_floating_nodes = fallback_nodes
+        self._floating_node_bboxes = _collect_floating_node_bboxes(
+            compiled, self.poisson_solver._floating_id_to_dof
+        )
+        self._navigator = navigator
         self._standalone_mode = False
 
     @classmethod
@@ -482,6 +738,7 @@ class ChargingSolver:
         dirichlet_mask = np.zeros((nx, ny, nz), dtype=bool)
         dirichlet_values_V = np.zeros((nx, ny, nz), dtype=np.float64)
         floating_id_grid = np.zeros((nx, ny, nz), dtype=np.int32)
+        non_charging_mask = np.zeros((nx, ny, nz), dtype=bool)
         material_map: dict[int, GeoMaterial] = {}
         conductor_masks: dict[int, np.ndarray] = {}
         conductor_id_by_name: dict[str, int] = {}
@@ -491,6 +748,9 @@ class ChargingSolver:
             mask_m = med_ids == int(mid)
             if np.any(mask_m):
                 eps_r[mask_m] = max(float(med.material.eps_r_static), 1.0)
+        if np.any(node_ids < 0):
+            material_map.setdefault(-1, VACUUM)
+            med_ids = np.where(node_ids < 0, -1, med_ids)
 
         unique_nids = np.unique(node_ids)
         for nid_np in unique_nids:
@@ -504,9 +764,15 @@ class ChargingSolver:
 
             mask_n = node_ids == nid
             is_floating = bool(compiled.node_is_floating[nid])
+            is_non_charging_insulator = (
+                not med.charging_enabled and med.material.category == MaterialCategory.INSULATOR
+            )
             is_conductor = (
                 med.material.category == MaterialCategory.METAL
-                or (not med.charging_enabled and med.material.category != MaterialCategory.VACUUM)
+                or (
+                    not med.charging_enabled
+                    and med.material.category not in (MaterialCategory.VACUUM, MaterialCategory.INSULATOR)
+                )
             )
 
             if is_floating:
@@ -516,14 +782,27 @@ class ChargingSolver:
                 dirichlet_mask[mask_n] = True
                 dirichlet_values_V[mask_n] = float(compiled.node_bias_voltage_V[nid])
                 conductor_masks[nid] = mask_n
+            elif is_non_charging_insulator:
+                non_charging_mask[mask_n] = True
 
             if is_floating or is_conductor:
-                path = compiled.node_paths[nid]
-                conductor_id_by_name[path] = nid
-                leaf = path.rsplit("/", 1)[-1]
-                conductor_id_by_name.setdefault(leaf, nid)
-                base = leaf.rsplit("_", 1)[0]
-                conductor_id_by_name.setdefault(base, nid)
+                _register_conductor_names(conductor_id_by_name, compiled, nid)
+
+        fallback_nodes = _apply_floating_subvoxel_fallback(
+            grid=grid,
+            compiled=compiled,
+            navigator=nav,
+            node_ids=node_ids,
+            med_ids=med_ids,
+            eps_r=eps_r,
+            dirichlet_mask=dirichlet_mask,
+            floating_id_grid=floating_id_grid,
+            non_charging_mask=non_charging_mask,
+            material_map=material_map,
+            conductor_masks=conductor_masks,
+            conductor_id_by_name=conductor_id_by_name,
+        )
+        non_charging_mask[floating_id_grid > 0] = False
 
         poisson = PoissonSolver3D(
             grid=grid,
@@ -536,16 +815,67 @@ class ChargingSolver:
         )
         transport = ChargeTransportModel(
             grid=grid,
-            material_id_grid=med_ids,
+            material_id_grid=med_ids.astype(np.int32),
             material_map=material_map,
         )
-        return cls(
+        solver = cls(
             grid=grid,
             poisson_solver=poisson,
             transport_model=transport,
             conductor_masks=conductor_masks,
             conductor_id_by_name=conductor_id_by_name,
         )
+        solver._non_charging_mask = non_charging_mask
+        solver._subvoxel_floating_nodes = fallback_nodes
+        solver._floating_node_bboxes = _collect_floating_node_bboxes(
+            compiled, poisson._floating_id_to_dof
+        )
+        solver._navigator = nav
+        return solver
+
+    def _resolve_solid_index(
+        self,
+        ix: int,
+        iy: int,
+        iz: int,
+        pos: np.ndarray,
+    ) -> tuple[int, int, int] | None:
+        """Map a boundary-straddling voxel to the nearest eligible charging-solid face neighbor."""
+        is_vac = self.transport_model._is_vacuum
+        dirichlet_mask = self.poisson_solver.dirichlet_mask
+        non_charging_mask = self._non_charging_mask
+        floating_id_grid = self.poisson_solver.floating_id_grid
+        nx, ny, nz = self.grid.shape
+        orig = self.grid.origin_nm
+        sp = self.grid.spacing_nm
+        best_idx: tuple[int, int, int] | None = None
+        best_d2 = math.inf
+        for dix, diy, diz in (
+            (0, 0, -1),
+            (0, 0, 1),
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+        ):
+            jx, jy, jz = ix + dix, iy + diy, iz + diz
+            if (
+                0 <= jx < nx
+                and 0 <= jy < ny
+                and 0 <= jz < nz
+                and not is_vac[jx, jy, jz]
+                and not dirichlet_mask[jx, jy, jz]
+                and not non_charging_mask[jx, jy, jz]
+                and int(floating_id_grid[jx, jy, jz]) == 0
+            ):
+                dx = pos[0] - (orig[0] + jx * sp[0])
+                dy = pos[1] - (orig[1] + jy * sp[1])
+                dz = pos[2] - (orig[2] + jz * sp[2])
+                d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_idx = (jx, jy, jz)
+        return best_idx
 
     def deposit_charge(
         self,
@@ -571,25 +901,102 @@ class ChargingSolver:
         else:
             raise ValueError(f"pos_nm must have shape (3,) or (N, 3), got {pts.shape}")
 
+        navigator = self._navigator
+        floating_bboxes = self._floating_node_bboxes
+        floating_dofs = self.poisson_solver._floating_id_to_dof
+        dirichlet_mask = self.poisson_solver.dirichlet_mask
+        non_charging_mask = self._non_charging_mask
+        floating_id_grid = self.poisson_solver.floating_id_grid
+        is_vacuum = self.transport_model._is_vacuum
+        energy_accum = self.transport_model.energy_dep_eV_accum
+        compiled = navigator.compiled if navigator is not None else None
+
         for i in range(pts_b.shape[0]):
-            idx = self.grid.pos_to_index(pts_b[i], clamp=False)
+            p = pts_b[i]
+            idx = self.grid.pos_to_index(p, clamp=False)
             if idx is None:
                 continue
             ix, iy, iz = idx
-            if self.poisson_solver.dirichlet_mask[ix, iy, iz]:
+            q_val = float(q_b[i])
+            e_val = float(e_b[i])
+
+            if navigator is not None and compiled is not None:
+                in_flt_bbox = False
+                for _, fbmin, fbmax in floating_bboxes:
+                    if (
+                        fbmin[0] <= p[0] <= fbmax[0]
+                        and fbmin[1] <= p[1] <= fbmax[1]
+                        and fbmin[2] <= p[2] <= fbmax[2]
+                    ):
+                        in_flt_bbox = True
+                        break
+
+                is_dir = bool(dirichlet_mask[ix, iy, iz])
+                fid = int(floating_id_grid[ix, iy, iz])
+                fid_is_geo_floating = (
+                    fid > 0
+                    and 0 <= fid < compiled.n_geo_nodes
+                    and bool(compiled.node_is_floating[fid])
+                )
+                is_vac_non_dir = bool(is_vacuum[ix, iy, iz]) and not is_dir
+
+                if in_flt_bbox or (fid_is_geo_floating and not is_dir) or is_vac_non_dir:
+                    loc_nid, loc_mid = navigator.locate_point(p)
+                    if loc_nid < 0 or loc_nid >= compiled.n_geo_nodes:
+                        continue
+                    med = compiled.medium_map.get(int(loc_mid))
+                    if med is None or med.material.category == MaterialCategory.VACUUM:
+                        continue
+                    if bool(compiled.node_is_floating[loc_nid]):
+                        if loc_nid in floating_dofs:
+                            self.floating_charges_e[loc_nid] = (
+                                self.floating_charges_e.get(loc_nid, 0.0) + q_val
+                            )
+                            if e_val > 0.0:
+                                energy_accum[ix, iy, iz] += e_val
+                        continue
+                    is_charging_solid = (
+                        med.material.category != MaterialCategory.METAL
+                        and bool(med.charging_enabled)
+                    )
+                    if not is_charging_solid:
+                        continue
+                    if (
+                        is_vacuum[ix, iy, iz]
+                        or dirichlet_mask[ix, iy, iz]
+                        or non_charging_mask[ix, iy, iz]
+                        or int(floating_id_grid[ix, iy, iz]) != 0
+                    ):
+                        solid_idx = self._resolve_solid_index(ix, iy, iz, p)
+                        if solid_idx is None:
+                            continue
+                        ix, iy, iz = solid_idx
+                    self.transport_model.deposit_at_index(
+                        ix,
+                        iy,
+                        iz,
+                        charge_e=q_val,
+                        energy_dep_eV=e_val,
+                    )
+                    continue
+
+            if dirichlet_mask[ix, iy, iz]:
                 continue
-            fid = int(self.poisson_solver.floating_id_grid[ix, iy, iz])
+            if non_charging_mask[ix, iy, iz]:
+                continue
+            fid = int(floating_id_grid[ix, iy, iz])
             if fid > 0:
-                self.floating_charges_e[fid] = self.floating_charges_e.get(fid, 0.0) + float(q_b[i])
-                if float(e_b[i]) > 0.0:
-                    self.transport_model.energy_dep_eV_accum[ix, iy, iz] += float(e_b[i])
+                if fid in floating_dofs:
+                    self.floating_charges_e[fid] = self.floating_charges_e.get(fid, 0.0) + q_val
+                    if e_val > 0.0:
+                        energy_accum[ix, iy, iz] += e_val
                 continue
             self.transport_model.deposit_at_index(
                 ix,
                 iy,
                 iz,
-                charge_e=float(q_b[i]),
-                energy_dep_eV=float(e_b[i]),
+                charge_e=q_val,
+                energy_dep_eV=e_val,
             )
 
     def update_fields(
@@ -627,6 +1034,14 @@ class ChargingSolver:
             raise KeyError(f"Unknown conductor ID {cid}. Known: {sorted(self._conductor_masks.keys())}")
         mask = self._conductor_masks[cid]
         self.poisson_solver.set_dirichlet_values(mask, float(voltage_V))
+        if self._floating_node_bboxes:
+            self._floating_node_bboxes = [
+                entry for entry in self._floating_node_bboxes if entry[0] != cid
+            ]
+        if self._subvoxel_floating_nodes:
+            self._subvoxel_floating_nodes = [
+                entry for entry in self._subvoxel_floating_nodes if entry[0] != cid
+            ]
 
     def surface_potential_map_V(self, z_surface_nm: float = 0.0) -> np.ndarray:
         """Return 2D ``[nx, ny]`` surface potential map (V) at ``z = z_surface_nm``."""
@@ -648,6 +1063,7 @@ class ChargingSolver:
 
     def as_charging_field(self, name: str = "charging_grid") -> GridPotentialEField:
         """Return an ``EMFieldComponent`` backed by this solver's 3D potential for ``CompositeEMField``."""
+        has_floating = bool(self.poisson_solver._floating_id_to_dof)
         if self._charging_field is None:
             self._charging_field = GridPotentialEField(
                 origin_nm=self.grid.origin_nm,
@@ -655,8 +1071,10 @@ class ChargingSolver:
                 potential_V=self.poisson_solver.potential_V,
                 outside_mode="zero",
                 name=name,
+                conservative_gradient=has_floating,
             )
         else:
             self._charging_field.name = name
+            self._charging_field.conservative_gradient = has_floating
             self._charging_field.update_potential(self.poisson_solver.potential_V)
         return self._charging_field

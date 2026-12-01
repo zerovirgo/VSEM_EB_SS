@@ -370,7 +370,18 @@ class SimulationPipeline:
             raise TypeError("beam_generator must be callable or provide a .generate(...) method")
 
         active_geo = self._resolve_active_geometry(config)
-        z_emit = self._resolve_safe_emission_z_nm(active_geo, config.scan_config, config.beam_z_nm)
+        eff_scan_base = config.scan_config
+        if active_geo is not None and getattr(eff_scan_base, "_origin_defaulted", False):
+            from dataclasses import replace as _dc_replace
+
+            eff_scan_base = _dc_replace(
+                eff_scan_base,
+                origin_nm=(
+                    -0.5 * eff_scan_base.nx * eff_scan_base.pixel_size_nm,
+                    -0.5 * eff_scan_base.ny * eff_scan_base.pixel_size_nm,
+                ),
+            )
+        z_emit = self._resolve_safe_emission_z_nm(active_geo, eff_scan_base, config.beam_z_nm)
 
         # Lazy import of M4 beam scanner if available
         try:
@@ -379,7 +390,7 @@ class SimulationPipeline:
             from vsem_eb_ss.beam.optics import BeamConfig, BeamOptics
             from vsem_eb_ss.beam.scanner import generate_beam_events
 
-            eff_scan = config.scan_config
+            eff_scan = eff_scan_base
             beam_optics_arg: BeamOptics | BeamConfig | None = None
             if config.beam_config is not None:
                 b_cfg = (
@@ -408,7 +419,7 @@ class SimulationPipeline:
             pass
 
         # Built-in chronological Poisson packet generator fallback
-        sc = config.scan_config
+        sc = eff_scan_base
         order = pixel_scan_order(sc)
         mean_np = sc.mean_electrons_per_pixel
         ox, oy = sc.origin_nm

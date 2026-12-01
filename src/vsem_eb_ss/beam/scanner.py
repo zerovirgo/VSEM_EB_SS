@@ -38,7 +38,7 @@ def make_scan_config(
     n_frames: int = 1,
     flyback_time_ns: float = 0.0,
     interlace_stride: int = 2,
-    origin_nm: tuple[float, float] = (0.0, 0.0),
+    origin_nm: tuple[float, float] | None = None,
     seed: int = 42,
 ) -> ScanConfig:
     """Construct a :class:`ScanConfig` from either ``scan_rate_MHz`` or ``dwell_time_ns``."""

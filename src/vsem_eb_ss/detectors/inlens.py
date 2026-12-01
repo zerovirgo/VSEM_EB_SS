@@ -89,7 +89,7 @@ class InLensConfig:
     load_resistance_ohm: float = 1.0e4
     bandwidth_MHz: float = 20.0
     temperature_K: float = ROOM_TEMP_K
-    dead_time_ns: float = 5.0
+    dead_time_ns: float = 0.0
     dead_time_mode: str = "non_paralyzable"
     adc_v_min_V: float = 0.0
     adc_v_max_V: float = 10.0

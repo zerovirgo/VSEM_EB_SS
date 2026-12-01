@@ -716,6 +716,7 @@ class FinFET:
     wafer_width_y_nm: float = 200.0
     world_margin_nm: float = 200.0
     fin_pitch_nm: float | None = None
+    include_chamber: bool = False
 
     def __post_init__(self) -> None:
         dims = (
@@ -769,6 +770,35 @@ class FinFET:
         parent: GeoVolume | None = None,
     ) -> GeoManager:
         top_z = self.fin_height_nm + self.gate_oxide_thickness_nm + self.gate_height_nm
+        if self.include_chamber and manager is None and parent is None:
+            # Short-WD high-NA immersion CD-SEM objective collecting sidewall SEs up to ~80 deg
+            wd = max(140.0, top_z + 80.0)
+            h_pp = 40.0
+            r_pp_in = max(850.0, 6.0 * wd)
+            r_pp_out = max(r_pp_in + 350.0, 8.5 * wd)
+            r_ch = max(2400.0, r_pp_out + 1000.0)
+            tw = max(100.0, 0.07 * r_ch)
+            stage_t = 150.0
+            stage_r = max(600.0, 0.75 * max(self.wafer_width_x_nm, self.wafer_width_y_nm))
+            z_bot = min(-650.0, self.bottom_z_nm - stage_t - 200.0)
+            z_top = wd + h_pp + 0.8 * wd
+            chamber = ChamberBuilder(
+                working_distance_nm=wd,
+                chamber_radius_nm=r_ch,
+                wall_thickness_nm=tw,
+                chamber_bottom_z_nm=z_bot,
+                chamber_top_z_nm=z_top,
+                stage_radius_nm=stage_r,
+                stage_thickness_nm=stage_t,
+                wafer_bottom_z_nm=self.bottom_z_nm,
+                pole_piece_inner_radius_nm=r_pp_in,
+                pole_piece_outer_radius_nm=r_pp_out,
+                pole_piece_height_nm=h_pp,
+                inlens_r_min_frac=0.035,
+                inlens_r_max_frac=0.96,
+            )
+            return chamber.build(specimen=self)
+
         mgr, target, _ = _create_world_if_needed(
             manager,
             parent,
@@ -846,23 +876,70 @@ class FinFET:
 
         # 3. Conformal Gate Oxide (y in [-lg/2, +lg/2])
         ox_z_top = hf + tox
-        add_box("FinFET_GateOx_Left", -0.5 * wf - tox, -0.5 * wf, -0.5 * lg, 0.5 * lg, 0.0, ox_z_top, ox_med)
-        add_box("FinFET_GateOx_Right", 0.5 * wf, 0.5 * wf + tox, -0.5 * lg, 0.5 * lg, 0.0, ox_z_top, ox_med)
+        add_box("FinFET_GateOx_Left", -0.5 * wf - tox, -0.5 * wf, -0.5 * lg, 0.5 * lg, 0.0, hf, ox_med)
+        add_box("FinFET_GateOx_Right", 0.5 * wf, 0.5 * wf + tox, -0.5 * lg, 0.5 * lg, 0.0, hf, ox_med)
         add_box("FinFET_GateOx_Top", -0.5 * wf, 0.5 * wf, -0.5 * lg, 0.5 * lg, hf, ox_z_top, ox_med)
 
-        # 4. Metal Gate (y in [-lg/2, +lg/2])
+        # 4. Conformal 3D Metal Gate with Self-Aligned Contact (SAC) dielectric cap:
+        #    Sits at height hg over the STI flanks and conformally rides over the fin
+        #    between x = ±wf/2, with conformal TiN sidewall rims flanking a recessed
+        #    spacer-dielectric SAC cap across the horizontal gate surfaces (standard RMG FinFET).
         gate_z_top = ox_z_top + hg
-        add_box("FinFET_Gate_Left", -0.5 * wg, -0.5 * wf - tox, -0.5 * lg, 0.5 * lg, 0.0, gate_z_top, gate_med)
-        add_box("FinFET_Gate_Right", 0.5 * wf + tox, 0.5 * wg, -0.5 * lg, 0.5 * lg, 0.0, gate_z_top, gate_med)
-        add_box("FinFET_Gate_Top", -0.5 * wf - tox, 0.5 * wf + tox, -0.5 * lg, 0.5 * lg, ox_z_top, gate_z_top, gate_med)
+        cap_h = min(6.0, 0.25 * hg)
+        rim_w = min(1.5, 0.20 * wf)
+        z_flank_cap_bot = hg - cap_h
+        add_box(
+            "FinFET_Gate_Left", -0.5 * wg, -0.5 * wf - tox, -0.5 * lg, 0.5 * lg, 0.0, z_flank_cap_bot, gate_med
+        )
+        add_box(
+            "FinFET_Gate_SAC_Left", -0.5 * wg, -0.5 * wf - tox, -0.5 * lg, 0.5 * lg, z_flank_cap_bot, hg, sp_med
+        )
+        add_box(
+            "FinFET_Gate_Right", 0.5 * wf + tox, 0.5 * wg, -0.5 * lg, 0.5 * lg, 0.0, z_flank_cap_bot, gate_med
+        )
+        add_box(
+            "FinFET_Gate_SAC_Right", 0.5 * wf + tox, 0.5 * wg, -0.5 * lg, 0.5 * lg, z_flank_cap_bot, hg, sp_med
+        )
+        z_cap_bot = gate_z_top - cap_h
+        add_box("FinFET_Gate_Top", -0.5 * wf, 0.5 * wf, -0.5 * lg, 0.5 * lg, ox_z_top, z_cap_bot, gate_med)
+        add_box(
+            "FinFET_Gate_Top_LeftRim",
+            -0.5 * wf,
+            -0.5 * wf + rim_w,
+            -0.5 * lg,
+            0.5 * lg,
+            z_cap_bot,
+            gate_z_top,
+            gate_med,
+        )
+        add_box(
+            "FinFET_Gate_Top_RightRim",
+            0.5 * wf - rim_w,
+            0.5 * wf,
+            -0.5 * lg,
+            0.5 * lg,
+            z_cap_bot,
+            gate_z_top,
+            gate_med,
+        )
+        add_box(
+            "FinFET_Gate_SAC_Cap",
+            -0.5 * wf + rim_w,
+            0.5 * wf - rim_w,
+            -0.5 * lg,
+            0.5 * lg,
+            z_cap_bot,
+            gate_z_top,
+            sp_med,
+        )
 
-        # 5. Spacers on +Y and -Y sides (avoiding Fin)
+        # 5. Conformal Spacers on +Y and -Y sides (avoiding Fin)
         for tag, y0, y1 in (
             ("Pos", 0.5 * lg, 0.5 * lg + tsp),
             ("Neg", -0.5 * lg - tsp, -0.5 * lg),
         ):
-            add_box(f"FinFET_Spacer_{tag}_Left", -0.5 * wg, -0.5 * wf, y0, y1, 0.0, gate_z_top, sp_med)
-            add_box(f"FinFET_Spacer_{tag}_Right", 0.5 * wf, 0.5 * wg, y0, y1, 0.0, gate_z_top, sp_med)
+            add_box(f"FinFET_Spacer_{tag}_Left", -0.5 * wg, -0.5 * wf, y0, y1, 0.0, hg, sp_med)
+            add_box(f"FinFET_Spacer_{tag}_Right", 0.5 * wf, 0.5 * wg, y0, y1, 0.0, hg, sp_med)
             add_box(f"FinFET_Spacer_{tag}_Top", -0.5 * wf, 0.5 * wf, y0, y1, hf, gate_z_top, sp_med)
 
         if mgr.top_volume is not None:
@@ -1132,6 +1209,8 @@ class ChamberBuilder:
     bse_n_rings: int = 1
     etd_grid_bias_V: float = 300.0
     inlens_bias_V: float = 0.0
+    inlens_r_min_frac: float = 0.35
+    inlens_r_max_frac: float = 0.85
 
     def __post_init__(self) -> None:
         if self.working_distance_nm <= 0.0 or self.chamber_radius_nm <= 0.0 or self.wall_thickness_nm <= 0.0:
@@ -1146,6 +1225,11 @@ class ChamberBuilder:
             raise ValueError("chamber_bottom_z_nm must lie below the specimen stage")
         if self.bse_n_quadrants < 1 or self.bse_n_rings < 1:
             raise ValueError("BSE detector requires bse_n_quadrants >= 1 and bse_n_rings >= 1")
+        if not (0.0 < self.inlens_r_min_frac < self.inlens_r_max_frac <= 1.0):
+            raise ValueError(
+                "inlens_r_min_frac and inlens_r_max_frac must satisfy "
+                f"0 < r_min_frac < r_max_frac <= 1, got ({self.inlens_r_min_frac}, {self.inlens_r_max_frac})"
+            )
         min_top_z = self.working_distance_nm + self.pole_piece_height_nm + 0.35 * self.working_distance_nm
         if self.chamber_top_z_nm <= min_top_z:
             raise ValueError(f"chamber_top_z_nm ({self.chamber_top_z_nm}) must exceed {min_top_z}")
@@ -1311,7 +1395,11 @@ class ChamberBuilder:
         il_h = min(0.15 * wd, 0.4 * (z_top - (wd + h_pp + il_gap)))
         inlens_vol = GeoVolume(
             "InLens_Detector",
-            Tube(r_max=0.85 * r_pp_in, r_min=0.35 * r_pp_in, dz=il_h),
+            Tube(
+                r_max=self.inlens_r_max_frac * r_pp_in,
+                r_min=self.inlens_r_min_frac * r_pp_in,
+                dz=il_h,
+            ),
             inlens_med,
             metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 1, "segment_id": 0},
         )
@@ -1405,6 +1493,350 @@ def build_chamber_geometry(
     return chamber.build(specimen=specimen)
 
 
+def build_pvc_via_pair(
+    via_material: str | GeoMaterial = "Cu",
+    ild_material: str | GeoMaterial = "SiO2",
+    substrate_material: str | GeoMaterial = "Si",
+    via_diameter_nm: float = 40.0,
+    via_pitch_nm: float = 120.0,
+    ild_thickness_nm: float = 150.0,
+    *,
+    floating_bottom_gap_nm: float | None = None,
+    substrate_thickness_nm: float = 150.0,
+    wafer_width_x_nm: float | None = None,
+    wafer_width_y_nm: float = 200.0,
+    include_upper_detector: bool = True,
+    world_margin_nm: float = 250.0,
+) -> GeoManager:
+    """Build a zero-overlap grounded-vs-floating via pair for Passive Voltage Contrast (PVC) EBI.
+
+    - Grounded via centered at ``x = -via_pitch_nm / 2, y = 0`` extends through the full ILD
+      to the grounded substrate (``is_floating_conductor=False, bias_voltage_V=0.0``).
+    - Floating (open) via centered at ``x = +via_pitch_nm / 2, y = 0`` is electrically isolated
+      above the substrate by ``floating_bottom_gap_nm`` of ILD (``is_floating_conductor=True``).
+    - Optional upper sensitive ETD collector (``detector_id=0``) sits above the charging region.
+    """
+    d_via = float(via_diameter_nm)
+    pitch = float(via_pitch_nm)
+    h_ild = float(ild_thickness_nm)
+    h_sub = float(substrate_thickness_nm)
+    wy = float(wafer_width_y_nm)
+    margin = float(world_margin_nm)
+
+    if any(not math.isfinite(v) or v <= 0.0 for v in (d_via, pitch, h_ild, h_sub, wy, margin)):
+        raise ValueError("All PVC via pair dimensions must be finite and positive")
+    if pitch <= d_via:
+        raise ValueError(f"via_pitch_nm ({pitch}) must exceed via_diameter_nm ({d_via})")
+    if wy <= d_via:
+        raise ValueError(f"wafer_width_y_nm ({wy}) must exceed via_diameter_nm ({d_via})")
+
+    gap = (
+        max(0.5 * h_ild, h_ild - 10.0)
+        if floating_bottom_gap_nm is None
+        else float(floating_bottom_gap_nm)
+    )
+    if not math.isfinite(gap) or gap <= 0.0 or gap >= h_ild:
+        raise ValueError(
+            f"floating_bottom_gap_nm ({gap}) must satisfy 0 < gap < ild_thickness_nm ({h_ild})"
+        )
+
+    wx = (
+        max(320.0, pitch + 2.0 * d_via + 120.0)
+        if wafer_width_x_nm is None
+        else float(wafer_width_x_nm)
+    )
+    if not math.isfinite(wx) or wx <= pitch + d_via:
+        raise ValueError(f"wafer_width_x_nm ({wx}) must exceed via_pitch_nm + via_diameter_nm")
+
+    _resolve_material(via_material)
+    _resolve_material(ild_material)
+    _resolve_material(substrate_material)
+
+    det_z_center = 500.0
+    det_dz = 10.0
+    det_lx = max(wx + 1.8 * margin, 1050.0)
+    det_ly = max(wy + 1.8 * margin, 1050.0)
+    world_lx = max(wx + 2.0 * margin, det_lx + 40.0)
+    world_ly = max(wy + 2.0 * margin, det_ly + 40.0)
+    world_z_max = max(margin, det_z_center + det_dz + 60.0)
+    mgr, target, _ = _create_world_if_needed(
+        None,
+        None,
+        world_lx=world_lx,
+        world_ly=world_ly,
+        world_z_min=-(h_ild + h_sub) - margin,
+        world_z_max=world_z_max,
+        manager_name="PVCViaPair",
+    )
+
+    sub_med = _make_medium(
+        mgr,
+        "Med_PVC_Substrate",
+        substrate_material,
+        is_floating_conductor=False,
+        bias_voltage_V=0.0,
+        charging_enabled=False,
+    )
+    ild_med = _make_medium(mgr, "Med_PVC_ILD", ild_material, charging_enabled=False)
+    gnd_via_med = _make_medium(
+        mgr,
+        "Med_PVC_ViaGrounded",
+        via_material,
+        is_floating_conductor=False,
+        bias_voltage_V=0.0,
+        charging_enabled=False,
+    )
+    flt_via_med = _make_medium(
+        mgr,
+        "Med_PVC_ViaFloating",
+        via_material,
+        is_floating_conductor=True,
+        bias_voltage_V=0.0,
+        charging_enabled=True,
+    )
+
+    sub_vol = GeoVolume(
+        "PVC_Substrate",
+        Box(wx, wy, h_sub),
+        sub_med,
+        metadata={"role": int(VolumeRole.SPECIMEN)},
+    )
+    ild_vol = GeoVolume(
+        "PVC_ILD",
+        Box(wx, wy, h_ild),
+        ild_med,
+        metadata={"role": int(VolumeRole.SPECIMEN)},
+    )
+
+    r_via = 0.5 * d_via
+    gnd_via_vol = GeoVolume(
+        "PVC_Via_Grounded",
+        Tube(r_max=r_via, dz=h_ild),
+        gnd_via_med,
+        metadata={"role": int(VolumeRole.SPECIMEN), "grounded": True},
+    )
+    flt_depth = h_ild - gap
+    flt_via_vol = GeoVolume(
+        "PVC_Via_Floating",
+        Tube(r_max=r_via, dz=flt_depth),
+        flt_via_med,
+        metadata={"role": int(VolumeRole.SPECIMEN), "grounded": False},
+    )
+
+    # Inside ILD (local z in [-h_ild/2, +h_ild/2] <-> world z in [-h_ild, 0]):
+    ild_vol.add_node(
+        gnd_via_vol,
+        copy_id=0,
+        transform_4x4=translation_matrix(-0.5 * pitch, 0.0, 0.0),
+    )
+    ild_vol.add_node(
+        flt_via_vol,
+        copy_id=0,
+        transform_4x4=translation_matrix(0.5 * pitch, 0.0, 0.5 * (h_ild - flt_depth)),
+    )
+
+    target.add_node(
+        sub_vol,
+        copy_id=0,
+        transform_4x4=translation_matrix(0.0, 0.0, -h_ild - 0.5 * h_sub),
+    )
+    target.add_node(
+        ild_vol,
+        copy_id=0,
+        transform_4x4=translation_matrix(0.0, 0.0, -0.5 * h_ild),
+    )
+
+    if include_upper_detector:
+        etd_med = _make_medium(
+            mgr,
+            "Med_PVC_ETD",
+            "Au",
+            is_sensitive_detector=True,
+            detector_id=0,
+            charging_enabled=False,
+        )
+        etd_vol = GeoVolume(
+            "PVC_UpperETD",
+            Box(det_lx, det_ly, det_dz),
+            etd_med,
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 0, "segment_id": 0},
+        )
+        target.add_node(
+            etd_vol,
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, det_z_center),
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 0, "segment_id": 0},
+        )
+
+    if mgr.top_volume is not None:
+        mgr.rebuild_tree()
+    return mgr
+
+
+def build_bse_comp_topo_test_wafer(
+    materials: Sequence[str | GeoMaterial] = ("SiO2", "Si", "Cu", "W"),
+    strip_width_nm: float = 80.0,
+    step_height_nm: float = 40.0,
+    *,
+    strip_thickness_nm: float = 35.0,
+    strip_length_nm: float = 200.0,
+    substrate_material: str | GeoMaterial = "Si",
+    substrate_thickness_nm: float = 200.0,
+    include_bse_detector: bool = True,
+    world_margin_nm: float = 300.0,
+) -> GeoManager:
+    """Build a multi-material compositional + topographic step test wafer with 4-quadrant SSD-BSE.
+
+    Places adjacent thin-film material strips centered around ``x = 0`` (spanning ``[-N*w/2, +N*w/2]``)
+    flanked by continuous wafer shoulders. Strip 0 remains flat (for zero-topography symmetry checks),
+    while the rightmost strip (index ``N - 1``, e.g., ``W`` for 4 strips) is raised by ``step_height_nm``
+    to form opposing ``-X`` and ``+X`` vertical sidewalls. When ``include_bse_detector=True``, adds a
+    low-parallax 4-quadrant annular sensitive BSE detector (``detector_id=2``, ``segment_id=0..3``).
+    """
+    mat_list = list(materials)
+    if len(mat_list) == 0:
+        raise ValueError("materials must contain at least one material")
+    w_strip = float(strip_width_nm)
+    h_step = float(step_height_nm)
+    h_strip = float(strip_thickness_nm)
+    l_strip = float(strip_length_nm)
+    h_sub = float(substrate_thickness_nm)
+    margin = float(world_margin_nm)
+
+    if any(not math.isfinite(v) or v <= 0.0 for v in (w_strip, h_strip, l_strip, h_sub, margin)):
+        raise ValueError("All wafer dimensions must be finite and positive")
+    if not math.isfinite(h_step) or h_step < 0.0:
+        raise ValueError(f"step_height_nm must be finite and >= 0, got {step_height_nm}")
+
+    resolved_mats = [_resolve_material(m) for m in mat_list]
+    _resolve_material(substrate_material)
+
+    n_strips = len(resolved_mats)
+    total_x = n_strips * w_strip
+    x_start = -0.5 * total_x
+
+    # Low-parallax 4-quadrant annular SSD-BSE geometry (~0.5% parallax, 6-67 deg cone)
+    bse_z_center = 25000.0
+    bse_dz = 200.0
+    bse_r_min = 2500.0
+    bse_r_max = 60000.0
+    flank_pad_x = 400.0
+    wafer_lx = total_x + 2.0 * flank_pad_x
+    wafer_ly = max(l_strip, 600.0)
+
+    if include_bse_detector:
+        world_lx = max(wafer_lx + 2.0 * margin, 2.0 * (bse_r_max + 2000.0))
+        world_ly = max(wafer_ly + 2.0 * margin, 2.0 * (bse_r_max + 2000.0))
+        world_z_max = max(h_step + margin, bse_z_center + bse_dz + 2000.0)
+    else:
+        world_lx = wafer_lx + 2.0 * margin
+        world_ly = wafer_ly + 2.0 * margin
+        world_z_max = h_step + margin
+
+    mgr, target, _ = _create_world_if_needed(
+        None,
+        None,
+        world_lx=world_lx,
+        world_ly=world_ly,
+        world_z_min=-(h_strip + h_sub) - margin,
+        world_z_max=world_z_max,
+        manager_name="BSECompTopoWafer",
+    )
+
+    sub_med = _make_medium(
+        mgr,
+        "Med_BSETest_Sub",
+        substrate_material,
+        is_floating_conductor=False,
+        charging_enabled=False,
+    )
+    sub_vol = GeoVolume(
+        "BSETest_Substrate",
+        Box(wafer_lx, wafer_ly, h_sub),
+        sub_med,
+        metadata={"role": int(VolumeRole.SPECIMEN)},
+    )
+    target.add_node(
+        sub_vol,
+        copy_id=0,
+        transform_4x4=translation_matrix(0.0, 0.0, -h_strip - 0.5 * h_sub),
+    )
+
+    raised_idx = n_strips - 1
+    strip_meds: list[GeoMedium] = []
+    for idx, mat in enumerate(resolved_mats):
+        x0 = x_start + idx * w_strip
+        x1 = x0 + w_strip
+        z_top = h_step if (idx == raised_idx and h_step > 0.0) else 0.0
+        z_bot = -h_strip
+        med = _make_medium(mgr, f"Med_BSEStrip_{idx}_{mat.name}", mat, charging_enabled=False)
+        strip_meds.append(med)
+        strip_vol = GeoVolume(
+            f"BSETest_Strip_{idx}_{mat.name}",
+            Box(x1 - x0, wafer_ly, z_top - z_bot),
+            med,
+            metadata={"role": int(VolumeRole.SPECIMEN), "strip_index": idx},
+        )
+        target.add_node(
+            strip_vol,
+            copy_id=0,
+            transform_4x4=translation_matrix(0.5 * (x0 + x1), 0.0, 0.5 * (z_bot + z_top)),
+        )
+
+    # Continuous wafer shoulders outside the FOV prevent artificial edge-cliff BSE escape
+    left_flank_vol = GeoVolume(
+        "BSETest_Flank_Left",
+        Box(flank_pad_x, wafer_ly, h_strip),
+        strip_meds[0],
+        metadata={"role": int(VolumeRole.SPECIMEN)},
+    )
+    target.add_node(
+        left_flank_vol,
+        copy_id=0,
+        transform_4x4=translation_matrix(x_start - 0.5 * flank_pad_x, 0.0, -0.5 * h_strip),
+    )
+    right_flank_vol = GeoVolume(
+        "BSETest_Flank_Right",
+        Box(flank_pad_x, wafer_ly, h_strip),
+        strip_meds[-1],
+        metadata={"role": int(VolumeRole.SPECIMEN)},
+    )
+    target.add_node(
+        right_flank_vol,
+        copy_id=0,
+        transform_4x4=translation_matrix(x_start + total_x + 0.5 * flank_pad_x, 0.0, -0.5 * h_strip),
+    )
+
+    if include_bse_detector:
+        bse_med = _make_medium(
+            mgr,
+            "Med_BSETest_Detector",
+            "Si",
+            is_sensitive_detector=True,
+            detector_id=2,
+            charging_enabled=False,
+        )
+        for q in range(4):
+            p0 = q * 90.0
+            p1 = p0 + 90.0
+            seg_vol = GeoVolume(
+                f"BSETest_Seg_Q{q}",
+                Tube(r_max=bse_r_max, r_min=bse_r_min, dz=bse_dz, phi_min_deg=p0, phi_max_deg=p1),
+                bse_med,
+                metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 2, "segment_id": q},
+            )
+            target.add_node(
+                seg_vol,
+                copy_id=q,
+                transform_4x4=translation_matrix(0.0, 0.0, bse_z_center),
+                metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 2, "segment_id": q},
+            )
+
+    if mgr.top_volume is not None:
+        mgr.rebuild_tree()
+    return mgr
+
+
 __all__ = [
     "ChamberBuilder",
     "ContactHole",
@@ -1415,5 +1847,7 @@ __all__ = [
     "Via",
     "VolumeRole",
     "WaferStack",
+    "build_bse_comp_topo_test_wafer",
     "build_chamber_geometry",
+    "build_pvc_via_pair",
 ]

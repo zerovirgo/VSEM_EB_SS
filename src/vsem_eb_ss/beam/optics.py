@@ -182,10 +182,16 @@ class BeamOptics:
             )
 
         alpha = cfg.convergence_angle_rad
-        d_g = cfg.probe_diameter_nm if cfg.probe_diameter_nm is not None else cfg.source_size_nm
-        d_d = 0.6 * lam / alpha
-        d_s = 0.5 * cfg.spherical_aberration_nm * (alpha**3)
-        d_c = cfg.chromatic_aberration_nm * (cfg.energy_spread_eV / cfg.energy_eV) * alpha
+        if cfg.probe_diameter_nm is not None:
+            d_g = float(cfg.probe_diameter_nm)
+            d_d = 0.0
+            d_s = 0.0
+            d_c = 0.0
+        else:
+            d_g = cfg.source_size_nm
+            d_d = 0.6 * lam / alpha
+            d_s = 0.5 * cfg.spherical_aberration_nm * (alpha**3)
+            d_c = cfg.chromatic_aberration_nm * (cfg.energy_spread_eV / cfg.energy_eV) * alpha
         d_def = 2.0 * alpha * abs(cfg.defocus_nm)
         d_ast = alpha * abs(cfg.astigmatism_nm)
 

@@ -24,7 +24,9 @@ from vsem_eb_ss.geometry.semiconductor import (
     Via,
     VolumeRole,
     WaferStack,
+    build_bse_comp_topo_test_wafer,
     build_chamber_geometry,
+    build_pvc_via_pair,
 )
 from vsem_eb_ss.geometry.shapes import (
     AREA_TOL_NM2,
@@ -90,7 +92,9 @@ __all__ = [
     "Via",
     "VolumeRole",
     "WaferStack",
+    "build_bse_comp_topo_test_wafer",
     "build_chamber_geometry",
+    "build_pvc_via_pair",
     # navigator
     "CompiledGeometry",
     "Navigator",

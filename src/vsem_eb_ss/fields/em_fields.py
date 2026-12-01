@@ -746,6 +746,7 @@ class GridPotentialEField(EMFieldComponent):
         outside_mode: Literal["zero", "clamp"] = "zero",
         name: str = "charging_grid",
         enabled: bool = True,
+        conservative_gradient: bool = False,
     ) -> None:
         super().__init__(name=name, enabled=enabled)
         self.origin_nm = _as_pos3(origin_nm).copy()
@@ -758,6 +759,7 @@ class GridPotentialEField(EMFieldComponent):
         if outside_mode not in ("zero", "clamp"):
             raise ValueError(f"outside_mode must be 'zero' or 'clamp', got {outside_mode!r}")
         self.outside_mode: Literal["zero", "clamp"] = outside_mode
+        self.conservative_gradient: bool = bool(conservative_gradient)
         self._potential_V = np.empty((0, 0, 0), dtype=np.float64)
         self._E_grid = np.empty((0, 0, 0, 3), dtype=np.float64)
         self.update_potential(potential_V)
@@ -870,9 +872,97 @@ class GridPotentialEField(EMFieldComponent):
         b = np.zeros((n, 3), dtype=np.float64)
         if not self.enabled or n == 0:
             return e, b
-        e[:, 0] = self._trilinear_scalar_batch(self._E_grid[:, :, :, 0], pts)
-        e[:, 1] = self._trilinear_scalar_batch(self._E_grid[:, :, :, 1], pts)
-        e[:, 2] = self._trilinear_scalar_batch(self._E_grid[:, :, :, 2], pts)
+        if not self.conservative_gradient:
+            e[:, 0] = self._trilinear_scalar_batch(self._E_grid[:, :, :, 0], pts)
+            e[:, 1] = self._trilinear_scalar_batch(self._E_grid[:, :, :, 1], pts)
+            e[:, 2] = self._trilinear_scalar_batch(self._E_grid[:, :, :, 2], pts)
+            return e, b
+
+        phi = self._potential_V
+        nx, ny, nz = phi.shape
+        dx, dy, dz = self.spacing_nm
+
+        u = (pts[:, 0] - self.origin_nm[0]) / dx
+        v = (pts[:, 1] - self.origin_nm[1]) / dy
+        w = (pts[:, 2] - self.origin_nm[2]) / dz
+
+        in_bounds = (
+            (u >= 0.0)
+            & (u <= max(nx - 1, 0))
+            & (v >= 0.0)
+            & (v <= max(ny - 1, 0))
+            & (w >= 0.0)
+            & (w <= max(nz - 1, 0))
+        )
+
+        uc = np.clip(u, 0.0, max(nx - 1, 0))
+        vc = np.clip(v, 0.0, max(ny - 1, 0))
+        wc = np.clip(w, 0.0, max(nz - 1, 0))
+
+        if nx > 1:
+            i0 = np.minimum(np.floor(uc).astype(np.intp), nx - 2)
+            i1 = i0 + 1
+            tx = uc - i0
+        else:
+            i0 = np.zeros(n, dtype=np.intp)
+            i1 = i0
+            tx = np.zeros(n, dtype=np.float64)
+
+        if ny > 1:
+            j0 = np.minimum(np.floor(vc).astype(np.intp), ny - 2)
+            j1 = j0 + 1
+            ty = vc - j0
+        else:
+            j0 = np.zeros(n, dtype=np.intp)
+            j1 = j0
+            ty = np.zeros(n, dtype=np.float64)
+
+        if nz > 1:
+            k0 = np.minimum(np.floor(wc).astype(np.intp), nz - 2)
+            k1 = k0 + 1
+            tz = wc - k0
+        else:
+            k0 = np.zeros(n, dtype=np.intp)
+            k1 = k0
+            tz = np.zeros(n, dtype=np.float64)
+
+        p000 = phi[i0, j0, k0]
+        p100 = phi[i1, j0, k0]
+        p010 = phi[i0, j1, k0]
+        p110 = phi[i1, j1, k0]
+        p001 = phi[i0, j0, k1]
+        p101 = phi[i1, j0, k1]
+        p011 = phi[i0, j1, k1]
+        p111 = phi[i1, j1, k1]
+
+        omx = 1.0 - tx
+        omy = 1.0 - ty
+        omz = 1.0 - tz
+
+        if nx > 1:
+            e[:, 0] = -(
+                omy * omz * (p100 - p000)
+                + ty * omz * (p110 - p010)
+                + omy * tz * (p101 - p001)
+                + ty * tz * (p111 - p011)
+            ) / dx
+        if ny > 1:
+            e[:, 1] = -(
+                omx * omz * (p010 - p000)
+                + tx * omz * (p110 - p100)
+                + omx * tz * (p011 - p001)
+                + tx * tz * (p111 - p101)
+            ) / dy
+        if nz > 1:
+            e[:, 2] = -(
+                omx * omy * (p001 - p000)
+                + tx * omy * (p101 - p100)
+                + omx * ty * (p011 - p010)
+                + tx * ty * (p111 - p110)
+            ) / dz
+
+        if self.outside_mode == "zero":
+            e = np.where(in_bounds[:, np.newaxis], e, 0.0)
         return e, b
 
 

@@ -100,9 +100,10 @@ class ScanConfig:
     n_frames: int = 1
     flyback_time_ns: float = 0.0
     interlace_stride: int = 2
-    origin_nm: tuple[float, float] = (0.0, 0.0)
+    origin_nm: tuple[float, float] | None = None
     seed: int = 42
     frame_count: int | None = field(default=None, repr=False, compare=False)
+    _origin_defaulted: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.frame_count is not None:
@@ -122,7 +123,12 @@ class ScanConfig:
         if self.interlace_stride < 1:
             raise ValueError(f"interlace_stride must be >= 1, got {self.interlace_stride}")
         self.pattern = ScanPattern(self.pattern)
-        self.origin_nm = (float(self.origin_nm[0]), float(self.origin_nm[1]))
+        if self.origin_nm is None:
+            self.origin_nm = (0.0, 0.0)
+            self._origin_defaulted = True
+        else:
+            self.origin_nm = (float(self.origin_nm[0]), float(self.origin_nm[1]))
+            self._origin_defaulted = False
         self.frame_count = self.n_frames
 
     @property
