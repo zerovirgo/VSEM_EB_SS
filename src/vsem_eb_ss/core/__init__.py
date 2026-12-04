@@ -5,8 +5,10 @@ from __future__ import annotations
 from vsem_eb_ss.core import constants
 from vsem_eb_ss.core.backend import (
     BackendInfo,
+    detect_backend,
     get_array_module,
     get_backend_info,
+    get_device_info,
     is_cuda_available,
     is_cudasim_enabled,
     is_cupy_available,
@@ -32,8 +34,10 @@ from vsem_eb_ss.core.schema import (
 __all__ = [
     "constants",
     "BackendInfo",
+    "detect_backend",
     "get_array_module",
     "get_backend_info",
+    "get_device_info",
     "is_cuda_available",
     "is_cudasim_enabled",
     "is_cupy_available",

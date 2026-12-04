@@ -80,6 +80,7 @@ def select_backend(requested: str = "auto") -> str:
 
 
 resolve_backend = select_backend
+detect_backend = select_backend
 
 
 def get_backend_info(requested: str = "auto") -> BackendInfo:
@@ -137,6 +138,9 @@ def get_backend_info(requested: str = "auto") -> BackendInfo:
     )
 
 
+get_device_info = get_backend_info
+
+
 def get_array_module(backend: str = "auto") -> Any:
     """Return CuPy when running on physical CUDA with CuPy installed, else NumPy."""
     if select_backend(backend) == "cuda" and is_cupy_available():
@@ -151,3 +155,18 @@ def to_numpy(arr: Any) -> np.ndarray:
     if hasattr(arr, "get") and callable(arr.get):
         return np.asarray(arr.get())
     return np.asarray(arr)
+
+
+__all__ = [
+    "BackendInfo",
+    "detect_backend",
+    "get_array_module",
+    "get_backend_info",
+    "get_device_info",
+    "is_cuda_available",
+    "is_cudasim_enabled",
+    "is_cupy_available",
+    "resolve_backend",
+    "select_backend",
+    "to_numpy",
+]
