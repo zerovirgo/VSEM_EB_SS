@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vsem-eb-ss"
-version = "0.1.1"
+version = "0.1.2"
 description = "GPU-accelerated 3D SEM & E-Beam Inspection (EBI) semiconductor simulator"
 requires-python = ">=3.10,<3.15"
 license = { text = "MIT" }

@@ -49,7 +49,8 @@ from vsem_eb_ss.geometry.shapes import BoolOp, Box, CompositeShape, Tube
 from vsem_eb_ss.geometry.volume import GeoManager, GeoVolume, translation_matrix
 from vsem_eb_ss.materials.library import get_material
 from vsem_eb_ss.materials.material import GeoMaterial, GeoMixture, MaterialCategory
-from vsem_eb_ss.pipeline.runner import PipelineConfig, SimulationPipeline
+from vsem_eb_ss.pipeline.chunked import VRAMBudgetConfig, run_chunked_pipeline
+from vsem_eb_ss.pipeline.runner import PipelineConfig
 from vsem_eb_ss.viz.exporters import export_glb, export_html
 from vsem_eb_ss.viz.image2d import plot_sem_image, save_figure, save_tiff16
 from vsem_eb_ss.viz.scene3d import build_3d_scene
@@ -163,7 +164,7 @@ def get_ch(img: SEMImage, name: str) -> np.ndarray:
 
 @dataclass
 class RecipeOverrides:
-    """SEMVision G10e-style recipe overrides for primary electron dose & display LUT."""
+    """SEMVision G10e-style recipe & L4 24GB VRAM budget overrides."""
 
     beam_current_pA: float | None = None
     data_rate_MHz: float | None = None
@@ -171,6 +172,8 @@ class RecipeOverrides:
     frames: int | None = None
     dose_scale: float = 1.0
     gamma: float = 1.0
+    vram_limit_gb: float = 24.0
+    max_pe_per_batch: int | None = None
 
 
 _OVERRIDES = RecipeOverrides()
@@ -190,7 +193,18 @@ def norm_gray(arr: np.ndarray, p_lo: float = 1.0, p_hi: float = 99.5) -> np.ndar
     return out
 
 
+def hit_count(sim_result: Any) -> int:
+    """Return accumulated detector hit count across chunked batches or direct runs."""
+    meta = getattr(sim_result, "metadata", None)
+    if isinstance(meta, dict) and "n_detector_hits_accumulated" in meta:
+        return int(meta["n_detector_hits_accumulated"])
+    return len(sim_result.detector_hits)
+
+
 def species_counts(sim_result: Any) -> dict[str, int]:
+    meta = getattr(sim_result, "metadata", None)
+    if isinstance(meta, dict) and isinstance(meta.get("species_hit_counts"), dict):
+        return {str(k): int(v) for k, v in meta["species_hit_counts"].items()}
     counts: dict[str, int] = {}
     for h in sim_result.detector_hits:
         sp = h.species.name if isinstance(h.species, ParticleSpecies) else str(h.species)
@@ -304,24 +318,18 @@ def _apply_recipe_overrides(cfg: PipelineConfig) -> None:
 
 
 def run_safe_pipeline(cfg: PipelineConfig) -> Any:
-    """Execute SimulationPipeline with recipe overrides and automatic GPU->CPU fallback."""
+    """Execute VRAM-budgeted chunked pipeline with automatic multi-batch signal merging & GPU->CPU fallback."""
     global _ACTIVE_BACKEND
     _apply_recipe_overrides(cfg)
     eff_backend = _ACTIVE_BACKEND if cfg.backend == "auto" else cfg.backend
     cfg.backend = eff_backend
-    try:
-        return SimulationPipeline().run_all(cfg)
-    except Exception as exc:
-        if eff_backend != "cpu":
-            print(
-                f"  [Backend] '{eff_backend}' encountered runtime/JIT error ({type(exc).__name__}: {exc}); "
-                "falling back to Numba @njit 'cpu' backend.",
-                flush=True,
-            )
-            _ACTIVE_BACKEND = "cpu"
-            cfg.backend = "cpu"
-            return SimulationPipeline().run_all(cfg)
-        raise
+    budget = VRAMBudgetConfig(
+        vram_limit_gb=_OVERRIDES.vram_limit_gb,
+        max_pe_per_subbatch=_OVERRIDES.max_pe_per_batch,
+        verbose=not cfg.record_trajectories,
+    )
+    chunked_out = run_chunked_pipeline(cfg, budget=budget)
+    return chunked_out.pipeline_output
 
 
 # ---------------------------------------------------------------------------
@@ -452,7 +460,7 @@ def run_case1_finfet(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]
             seed=1001,
         )
     )
-    print(f"  Mode A (800 eV) done in {time.perf_counter()-t0:.1f}s | hits={len(out_a.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode A (800 eV) done in {time.perf_counter()-t0:.1f}s | hits={hit_count(out_a.sim_result)}", flush=True)
 
     # Mode B: 2.0 keV BSE-rich compositional + topographic mode (optimal interaction volume for 18 nm HKMG gate)
     t_b = time.perf_counter()
@@ -470,7 +478,7 @@ def run_case1_finfet(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]
             seed=1002,
         )
     )
-    print(f"  Mode B (2 keV) done in {time.perf_counter()-t_b:.1f}s | hits={len(out_b.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode B (2 keV) done in {time.perf_counter()-t_b:.1f}s | hits={hit_count(out_b.sim_result)}", flush=True)
 
     # Trajectory mini-pass across the center fin & gate for interactive 3D visualization
     scan_traj = ScanConfig(nx=8, ny=2, pixel_size_nm=12.0, dwell_time_ns=100.0, beam_current_pA=3.5, frame_count=1)
@@ -563,7 +571,7 @@ def run_case1_finfet(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]
     # Panel 2: 800 eV In-Lens SE
     ax = axes[0, 1]
     ax.imshow(norm_gray(inlens_800), cmap="gray", extent=[xs_nm[0], xs_nm[-1], ys_nm[0], ys_nm[-1]], origin="lower")
-    ax.set_title(f"Simulated In-Lens SE @ 800 eV (LV CD-SEM)\nEdge Bloom = {edge_bloom_ratio:.2f}x | Hits = {len(out_a.sim_result.detector_hits)}", fontsize=9.2)
+    ax.set_title(f"Simulated In-Lens SE @ 800 eV (LV CD-SEM)\nEdge Bloom = {edge_bloom_ratio:.2f}x | Hits = {hit_count(out_a.sim_result)}", fontsize=9.2)
     ax.set_xlabel("X (nm)")
     ax.set_ylabel("Y (nm)")
 
@@ -745,7 +753,7 @@ def run_case2_gaa(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
             seed=2001,
         )
     )
-    print(f"  Mode A (5.0 kV FE-SEM) done in {time.perf_counter()-t0:.1f}s | hits={len(out_5k.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode A (5.0 kV FE-SEM) done in {time.perf_counter()-t0:.1f}s | hits={hit_count(out_5k.sim_result)}", flush=True)
 
     # Mode B: 1.5 kV LV-SEM / LV-BSE (shallow escape depth ideal for 10 nm Si/Si0.75Ge0.25 superlattice Z-contrast)
     t_b = time.perf_counter()
@@ -762,7 +770,7 @@ def run_case2_gaa(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
             seed=2003,
         )
     )
-    print(f"  Mode B (1.5 kV LV-BSE/SE) done in {time.perf_counter()-t_b:.1f}s | hits={len(out_1k5.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode B (1.5 kV LV-BSE/SE) done in {time.perf_counter()-t_b:.1f}s | hits={hit_count(out_1k5.sim_result)}", flush=True)
 
     # Trajectory mini-pass across the recessed cavities and Si/SiGe stack
     scan_traj = ScanConfig(nx=5, ny=4, pixel_size_nm=14.0, origin_nm=(-28.0, -35.0), dwell_time_ns=100.0, beam_current_pA=2.5, frame_count=1)
@@ -865,13 +873,13 @@ def run_case2_gaa(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
 
     ax = axes[0, 1]
     ax.imshow(norm_gray(inlens_5k), cmap="gray", extent=[xs_nm[0], xs_nm[-1], ys_nm[0], ys_nm[-1]], origin="lower", aspect="auto")
-    ax.set_title(f"Mode A: In-Lens SE @ 5.0 kV (Exact Paper kV)\nSi Tip / Cavity = {tip_to_cavity_5k:.2f}x | Hits = {len(out_5k.sim_result.detector_hits)}", fontsize=9.2)
+    ax.set_title(f"Mode A: In-Lens SE @ 5.0 kV (Exact Paper kV)\nSi Tip / Cavity = {tip_to_cavity_5k:.2f}x | Hits = {hit_count(out_5k.sim_result)}", fontsize=9.2)
     ax.set_xlabel("X (nm)")
     ax.set_ylabel("Y (nm)")
 
     ax = axes[0, 2]
     ax.imshow(norm_gray(inlens_1k5), cmap="gray", extent=[xs_nm[0], xs_nm[-1], ys_nm[0], ys_nm[-1]], origin="lower", aspect="auto")
-    ax.set_title(f"Mode B: In-Lens SE @ 1.5 kV (High-Res Surface)\nSi Tip / Cavity = {tip_to_cavity_1k5:.2f}x | Hits = {len(out_1k5.sim_result.detector_hits)}", fontsize=9.2)
+    ax.set_title(f"Mode B: In-Lens SE @ 1.5 kV (High-Res Surface)\nSi Tip / Cavity = {tip_to_cavity_1k5:.2f}x | Hits = {hit_count(out_1k5.sim_result)}", fontsize=9.2)
     ax.set_xlabel("X (nm)")
     ax.set_ylabel("Y (nm)")
 
@@ -1046,7 +1054,7 @@ def run_case3_feol_har(out_dir: Path, *, high_res: bool = False) -> dict[str, An
             seed=3001,
         )
     )
-    print(f"  Mode A (no extractor) done in {time.perf_counter()-t0:.1f}s | hits={len(out_a.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode A (no extractor) done in {time.perf_counter()-t0:.1f}s | hits={hit_count(out_a.sim_result)}", flush=True)
 
     # Mode B: Babin et al. (SPIE 2012) Pre-Charge Voltage Contrast EBI @ 500 eV + Extractor + Flood Gun ACC
     t_b = time.perf_counter()
@@ -1080,7 +1088,7 @@ def run_case3_feol_har(out_dir: Path, *, high_res: bool = False) -> dict[str, An
             seed=3002,
         )
     )
-    print(f"  Mode B (500 eV EBI + extractor + charging) done in {time.perf_counter()-t_b:.1f}s | hits={len(out_b.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode B (500 eV EBI + extractor + charging) done in {time.perf_counter()-t_b:.1f}s | hits={hit_count(out_b.sim_result)}", flush=True)
 
     # Trajectory pass across the 3 contact holes showing SE extraction
     scan_traj = ScanConfig(nx=9, ny=1, pixel_size_nm=16.0, dwell_time_ns=150.0, beam_current_pA=2.0, frame_count=1)
@@ -1165,7 +1173,7 @@ def run_case3_feol_har(out_dir: Path, *, high_res: bool = False) -> dict[str, An
 
     ax = axes[0, 1]
     ax.imshow(norm_gray(inlens_a), cmap="gray", extent=[xs_nm[0], xs_nm[-1], ys_nm[0], ys_nm[-1]], origin="lower", aspect="auto")
-    ax.set_title(f"Mode A: Standard 500 eV SEM (No Extractor)\nDeep Bottoms Dark | Hits = {len(out_a.sim_result.detector_hits)}", fontsize=9.2)
+    ax.set_title(f"Mode A: Standard 500 eV SEM (No Extractor)\nDeep Bottoms Dark | Hits = {hit_count(out_a.sim_result)}", fontsize=9.2)
     ax.set_xlabel("X (nm)")
     ax.set_ylabel("Y (nm)")
 
@@ -1364,7 +1372,7 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
             seed=4001,
         )
     )
-    print(f"  Mode A (900 eV PVC EBI, 3 frames + Flood) done in {time.perf_counter()-t0:.1f}s | hits={len(out_a.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode A (900 eV PVC EBI, 3 frames + Flood) done in {time.perf_counter()-t0:.1f}s | hits={hit_count(out_a.sim_result)}", flush=True)
 
     # Mode B: 1.2 keV LV-SEM Compositional BSE (range ~15 nm < 16 nm half-pitch -> resolves Cu lines, bridge & notch!)
     t_b = time.perf_counter()
@@ -1387,7 +1395,7 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
             seed=4002,
         )
     )
-    print(f"  Mode B (1.2 keV LV-BSE/SE) done in {time.perf_counter()-t_b:.1f}s | hits={len(out_b.sim_result.detector_hits)}", flush=True)
+    print(f"  Mode B (1.2 keV LV-BSE/SE) done in {time.perf_counter()-t_b:.1f}s | hits={hit_count(out_b.sim_result)}", flush=True)
 
     # Trajectory pass across grounded vs floating lines & micro-bridge
     scan_traj = ScanConfig(nx=10, ny=2, pixel_size_nm=11.0, dwell_time_ns=100.0, beam_current_pA=3.0, frame_count=1)
@@ -1490,7 +1498,7 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
 
     ax = axes[0, 2]
     ax.imshow(norm_gray(inlens_1k2), cmap="gray", extent=[xs_nm[0], xs_nm[-1], ys_nm[0], ys_nm[-1]], origin="lower", aspect="auto")
-    ax.set_title(f"Mode B: 1.2 keV LV-SEM In-Lens SE (Uncharged)\n4 Cu Lines + Bridge + Notch | Hits = {len(out_b.sim_result.detector_hits)}", fontsize=9.0)
+    ax.set_title(f"Mode B: 1.2 keV LV-SEM In-Lens SE (Uncharged)\n4 Cu Lines + Bridge + Notch | Hits = {hit_count(out_b.sim_result)}", fontsize=9.0)
     ax.set_xlabel("X (nm)")
     ax.set_ylabel("Y (nm)")
 
@@ -1626,6 +1634,18 @@ def main() -> None:
         default=1.0,
         help="Display LUT gamma (e.g. 0.85 lifts dark floor/trench contrast against bright edge bloom)",
     )
+    parser.add_argument(
+        "--vram-limit-gb",
+        type=float,
+        default=24.0,
+        help="GPU VRAM ceiling in GB for automatic OOM-safe batch splitting (default 24.0 for NVIDIA L4)",
+    )
+    parser.add_argument(
+        "--max-pe-per-batch",
+        type=int,
+        default=None,
+        help="Optional explicit cap on primary electrons per GPU/CPU sub-batch",
+    )
     args = parser.parse_args()
 
     if args.beam_current_pA is not None and args.beam_current_pA <= 0.0:
@@ -1640,6 +1660,10 @@ def main() -> None:
         parser.error("--dose-scale must be > 0")
     if args.gamma <= 0.0:
         parser.error("--gamma must be > 0")
+    if args.vram_limit_gb <= 0.0:
+        parser.error("--vram-limit-gb must be > 0")
+    if args.max_pe_per_batch is not None and args.max_pe_per_batch < 1:
+        parser.error("--max-pe-per-batch must be >= 1")
 
     _ACTIVE_BACKEND = args.backend
     _OVERRIDES = RecipeOverrides(
@@ -1649,6 +1673,8 @@ def main() -> None:
         frames=args.frames,
         dose_scale=args.dose_scale,
         gamma=args.gamma,
+        vram_limit_gb=args.vram_limit_gb,
+        max_pe_per_batch=args.max_pe_per_batch,
     )
     if args.case == "check-geo":
         check_all_geometries()
