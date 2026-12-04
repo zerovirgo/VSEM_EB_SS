@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ from matplotlib.figure import Figure
 from vsem_eb_ss.acc.controller import ACCConfig, ACCController, ACCMode
 from vsem_eb_ss.beam.optics import BeamConfig
 from vsem_eb_ss.charging.poisson import ChargingSolver
+from vsem_eb_ss.core.constants import electrons_per_pixel
 from vsem_eb_ss.core.schema import ParticleSpecies, ScanConfig, SEMImage
 from vsem_eb_ss.detectors.bse_ssd import BSESSDConfig, SegmentedBSEDetector
 from vsem_eb_ss.detectors.etd import ETDConfig, EverhartThornleyDetector
@@ -160,15 +161,33 @@ def get_ch(img: SEMImage, name: str) -> np.ndarray:
     raise KeyError(f"Channel {name!r} not found in {list(img.channels.keys())}")
 
 
+@dataclass
+class RecipeOverrides:
+    """SEMVision G10e-style recipe overrides for primary electron dose & display LUT."""
+
+    beam_current_pA: float | None = None
+    data_rate_MHz: float | None = None
+    dwell_time_ns: float | None = None
+    frames: int | None = None
+    dose_scale: float = 1.0
+    gamma: float = 1.0
+
+
+_OVERRIDES = RecipeOverrides()
+
+
 def norm_gray(arr: np.ndarray, p_lo: float = 1.0, p_hi: float = 99.5) -> np.ndarray:
-    """Robust percentile stretch to [0, 1] for authentic SEM micrograph display."""
+    """Robust percentile stretch + optional gamma to [0, 1] for SEM micrograph display."""
     a = np.asarray(arr, dtype=np.float64)
     lo, hi = np.percentile(a, [p_lo, p_hi])
     if hi <= lo + 1e-12:
         lo, hi = float(np.min(a)), float(np.max(a))
     if hi <= lo + 1e-12:
         return np.zeros_like(a)
-    return np.clip((a - lo) / (hi - lo), 0.0, 1.0)
+    out = np.clip((a - lo) / (hi - lo), 0.0, 1.0)
+    if _OVERRIDES.gamma != 1.0 and _OVERRIDES.gamma > 0.0:
+        out = np.power(out, _OVERRIDES.gamma)
+    return out
 
 
 def species_counts(sim_result: Any) -> dict[str, int]:
@@ -191,6 +210,7 @@ def save_sem_micrograph(
         img,
         channel=channel,
         cmap="gray",
+        gamma=_OVERRIDES.gamma,
         show_scale_bar=True,
         show_metadata=True,
         title=f"{title}\n{subtitle}",
@@ -230,9 +250,63 @@ def export_3d_artifacts(
 _ACTIVE_BACKEND: str = "auto"
 
 
+def _apply_recipe_overrides(cfg: PipelineConfig) -> None:
+    """Apply G10e-style recipe overrides (Current, Data Rate / Dwell, Frames, Dose Scale) to imaging scans."""
+    if cfg.record_trajectories:
+        return
+
+    sc = cfg.scan_config
+    if _OVERRIDES.data_rate_MHz is not None:
+        dwell_ns = 1000.0 / float(_OVERRIDES.data_rate_MHz)
+    elif _OVERRIDES.dwell_time_ns is not None:
+        dwell_ns = float(_OVERRIDES.dwell_time_ns)
+    else:
+        dwell_ns = float(sc.dwell_time_ns)
+
+    data_rate_MHz = 1000.0 / dwell_ns
+    base_cur_pA = (
+        float(_OVERRIDES.beam_current_pA)
+        if _OVERRIDES.beam_current_pA is not None
+        else float(sc.beam_current_pA)
+    )
+    cur_pA = base_cur_pA * float(_OVERRIDES.dose_scale)
+    frames = int(_OVERRIDES.frames) if _OVERRIDES.frames is not None else int(sc.n_frames)
+
+    cfg.scan_config = replace(
+        sc,
+        dwell_time_ns=dwell_ns,
+        beam_current_pA=cur_pA,
+        n_frames=frames,
+    )
+    if isinstance(cfg.beam_config, BeamConfig):
+        cfg.beam_config = replace(cfg.beam_config, beam_current_pA=cur_pA)
+
+    # Auto-widen TIA preamplifier bandwidth so high Data Rates (e.g. 50-400 MHz) are not RC-smeared
+    min_bw_MHz = max(50.0, 2.0 * data_rate_MHz)
+    updated_dets = []
+    for det in cfg.detectors:
+        d_cfg = getattr(det, "config", None)
+        if d_cfg is not None and hasattr(d_cfg, "bandwidth_MHz") and float(d_cfg.bandwidth_MHz) < min_bw_MHz:
+            updated_dets.append(type(det)(replace(d_cfg, bandwidth_MHz=min_bw_MHz)))
+        else:
+            updated_dets.append(det)
+    cfg.detectors = updated_dets
+
+    e_per_frame = electrons_per_pixel(cur_pA, dwell_ns)
+    e_total = e_per_frame * frames
+    total_pes = int(round(e_total * cfg.scan_config.nx * cfg.scan_config.ny))
+    print(
+        f"  [Recipe] E0={cfg.beam_energy_eV:.0f} eV | I_beam={cur_pA:.2f} pA | "
+        f"DataRate={data_rate_MHz:.2f} MHz (dwell={dwell_ns:.1f} ns) | Frames={frames} "
+        f"=> {e_per_frame:.1f} e-/px/frame, {e_total:.1f} total e-/px (~{total_pes:,} PEs)",
+        flush=True,
+    )
+
+
 def run_safe_pipeline(cfg: PipelineConfig) -> Any:
-    """Execute SimulationPipeline with automatic GPU ('cuda') to Numba '@njit' CPU fallback."""
+    """Execute SimulationPipeline with recipe overrides and automatic GPU->CPU fallback."""
     global _ACTIVE_BACKEND
+    _apply_recipe_overrides(cfg)
     eff_backend = _ACTIVE_BACKEND if cfg.backend == "auto" else cfg.backend
     cfg.backend = eff_backend
     try:
@@ -1502,15 +1576,80 @@ def check_all_geometries() -> None:
 
 
 def main() -> None:
-    global _ACTIVE_BACKEND
-    parser = argparse.ArgumentParser()
+    global _ACTIVE_BACKEND, _OVERRIDES
+    parser = argparse.ArgumentParser(
+        description="VSEM_EB_SS Literature SEM/EBI Benchmark Runner with SEMVision G10e-style Recipe Controls",
+    )
     parser.add_argument("--case", choices=["finfet", "gaa", "feol_har", "beol", "all", "check-geo"], required=True)
     parser.add_argument("--out-root", type=Path, default=Path("."))
-    parser.add_argument("--high-res", action="store_true")
+    parser.add_argument("--high-res", action="store_true", help="Higher pixel density grid")
     parser.add_argument("--backend", choices=["auto", "cpu", "cuda", "cudasim"], default="auto")
+    parser.add_argument(
+        "--beam-current-pA",
+        "--current-pA",
+        dest="beam_current_pA",
+        type=float,
+        default=None,
+        help="Override primary beam current I_beam in pA (e.g. 50.0, 100.0 on SEMVision G10e)",
+    )
+    rate_group = parser.add_mutually_exclusive_group()
+    rate_group.add_argument(
+        "--data-rate-mhz",
+        "--datarate-mhz",
+        dest="data_rate_MHz",
+        type=float,
+        default=None,
+        help="Override pixel Data Rate in MHz (e.g. 10, 25, 50, 100 MHz => dwell = 1000 / rate ns)",
+    )
+    rate_group.add_argument(
+        "--dwell-ns",
+        dest="dwell_time_ns",
+        type=float,
+        default=None,
+        help="Override pixel dwell time directly in ns (mutually exclusive with --data-rate-mhz)",
+    )
+    parser.add_argument(
+        "--frames",
+        type=int,
+        default=None,
+        help="Override frame integration / averaging count (e.g. 8, 16, 32, 64 frames on SEMVision G10e)",
+    )
+    parser.add_argument(
+        "--dose-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier applied to beam current across all modes (e.g. 8.0 => 8x more electrons/pixel)",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=1.0,
+        help="Display LUT gamma (e.g. 0.85 lifts dark floor/trench contrast against bright edge bloom)",
+    )
     args = parser.parse_args()
 
+    if args.beam_current_pA is not None and args.beam_current_pA <= 0.0:
+        parser.error("--beam-current-pA must be > 0")
+    if args.data_rate_MHz is not None and args.data_rate_MHz <= 0.0:
+        parser.error("--data-rate-mhz must be > 0")
+    if args.dwell_time_ns is not None and args.dwell_time_ns <= 0.0:
+        parser.error("--dwell-ns must be > 0")
+    if args.frames is not None and args.frames < 1:
+        parser.error("--frames must be >= 1")
+    if args.dose_scale <= 0.0:
+        parser.error("--dose-scale must be > 0")
+    if args.gamma <= 0.0:
+        parser.error("--gamma must be > 0")
+
     _ACTIVE_BACKEND = args.backend
+    _OVERRIDES = RecipeOverrides(
+        beam_current_pA=args.beam_current_pA,
+        data_rate_MHz=args.data_rate_MHz,
+        dwell_time_ns=args.dwell_time_ns,
+        frames=args.frames,
+        dose_scale=args.dose_scale,
+        gamma=args.gamma,
+    )
     if args.case == "check-geo":
         check_all_geometries()
         return
