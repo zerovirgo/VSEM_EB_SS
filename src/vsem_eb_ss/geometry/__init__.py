@@ -42,6 +42,11 @@ from vsem_eb_ss.geometry.shapes import (
     TessellatedMesh,
     Tube,
 )
+from vsem_eb_ss.geometry.sram_cases import (
+    SRAMBEOLM0Specimen,
+    SRAMMEOLSpecimen,
+    build_sram_chamber_geometry,
+)
 from vsem_eb_ss.geometry.volume import (
     GeoManager,
     GeoNode,
@@ -88,6 +93,8 @@ __all__ = [
     "DefectParticle",
     "FinFET",
     "MetalLine",
+    "SRAMBEOLM0Specimen",
+    "SRAMMEOLSpecimen",
     "Trench",
     "Via",
     "VolumeRole",
@@ -95,6 +102,7 @@ __all__ = [
     "build_bse_comp_topo_test_wafer",
     "build_chamber_geometry",
     "build_pvc_via_pair",
+    "build_sram_chamber_geometry",
     # navigator
     "CompiledGeometry",
     "Navigator",

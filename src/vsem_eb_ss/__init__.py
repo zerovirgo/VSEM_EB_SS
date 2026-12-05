@@ -11,7 +11,7 @@ from vsem_eb_ss.core.backend import (
 )
 from vsem_eb_ss.core.schema import SCHEMA_VERSION
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
     "__version__",
