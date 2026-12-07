@@ -181,6 +181,23 @@ transport:
 | [`notebooks/02_charging_vc_and_acc.ipynb`](notebooks/02_charging_vc_and_acc.ipynb) | 3D Poisson charging, grounded vs. floating via PVC, AVC, CCVC, and ACC PID | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zerovirgo/VSEM_EB_SS/blob/main/notebooks/02_charging_vc_and_acc.ipynb) |
 | [`notebooks/03_root_cmssw_detector_analysis.ipynb`](notebooks/03_root_cmssw_detector_analysis.ipynb) | ROOT `TTree` / HDF5 / Parquet I/O, ETD/In-Lens/BSE-SSD comparison & fast re-digitization | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zerovirgo/VSEM_EB_SS/blob/main/notebooks/03_root_cmssw_detector_analysis.ipynb) |
 | [`notebooks/04_3d_wafer_and_trajectories.ipynb`](notebooks/04_3d_wafer_and_trajectories.ipynb) | 3D FinFET geometry, multi-species trajectory cascades, Plotly 3D & STL/OBJ/GLB/VTP export | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zerovirgo/VSEM_EB_SS/blob/main/notebooks/04_3d_wafer_and_trajectories.ipynb) |
+| [`notebooks/06_l4_24gb_vram_chunked_accumulation_colab.ipynb`](notebooks/06_l4_24gb_vram_chunked_accumulation_colab.ipynb) | OOM-safe 24 GB VRAM chunked GPU accumulation for high-SNR wide-FOV SEM/EBI simulation on NVIDIA L4 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zerovirgo/VSEM_EB_SS/blob/main/notebooks/06_l4_24gb_vram_chunked_accumulation_colab.ipynb) |
+
+---
+
+## SEMVision G10e 8-Case Wide-FOV (`540 × 540 nm`) Workbench & Non-Ideal 3D CD-SEM Metrology
+
+Build and audit all 8 wide-FOV multi-condition (`500 V – 10 kV`, In-Lens Wien/Retarding energy filters, `+ / −` multi-detector differential synthesis, `Sample-Only 1:1 nm` 3D mode, and dense Scan Point `#0` Thermo Fisher 5-zone Interaction Volume teardrop) semiconductor & reverse-engineered non-ideal 3D CD-SEM cases (`finfet`, `gaa`, `feol_har`, `beol`, `sram_meol`, `sram_m0`, `feol_cdsem`, `beol_cdsem`):
+
+```bash
+# Run 1 or all 8 wide-FOV G10e + non-ideal 3D CD-SEM cases (auto-selects CUDA on Colab GPU or CPU locally)
+python scripts/run_colab_gpu_g10e_cases.py --case all --backend auto --out-root outputs/g10e_colab_atlas
+
+# Run the automated 10-gate physics, speckle-free SNR, Interaction Volume & CD-SEM reference auditor
+python scripts/verify_g10e_workbench_quality.py --html outputs/g10e_colab_atlas/SEMVision_G10e_Atlas_Viewer.html --expected-cases 8
+```
+
+For autonomous coding agents, see [`AGENTS.md`](AGENTS.md) and the modular skills in [`skills/`](skills/) (`vsem-cdsem-3d-reverse-modeling`, `vsem-g10e-workbench-and-iv-audit`, `vsem-subagent-colab-gpu-orchestration`).
 
 ---
 
@@ -203,6 +220,6 @@ python scripts/check_secrets.py
 
 ```bash
 pytest tests/unit -v
-ruff check src tests
+ruff check src tests scripts
 python scripts/check_secrets.py
 ```

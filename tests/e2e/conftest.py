@@ -58,6 +58,7 @@ def artifact_dir(tmp_path: Path) -> Path:
 def jit_warmup_once() -> bool:
     """Optional session-level warmup helper to amortize Numba @njit compilation."""
     from tests.e2e.helpers import build_flat_wafer_geometry, make_primary_events
+
     from vsem_eb_ss.transport.engine import TransportEngine
 
     geo = build_flat_wafer_geometry(substrate_material="Si", width_nm=100.0, thickness_nm=50.0)

@@ -36,6 +36,7 @@ from vsem_eb_ss.geometry.semiconductor import (
     DefectParticle,
     FinFET,
     MetalLine,
+    SEMVisionG10ChamberBuilder,
     Trench,
     Via,
     WaferStack,
@@ -57,6 +58,7 @@ from vsem_eb_ss.viz.exporters import (
     export_geometry_per_volume,
     export_scene,
 )
+from vsem_eb_ss.viz.g10e_viewer import build_g10e_viewer_html
 from vsem_eb_ss.viz.image2d import (
     plot_multichannel_sem,
     plot_sem_image,
@@ -198,8 +200,10 @@ def _instantiate_specimen(preset: str, params: Mapping[str, Any] | None = None) 
 def _wrap_with_compact_chamber(
     specimen: Any,
     chamber_cfg: Mapping[str, Any] | None = None,
+    *,
+    chamber_model: str = "compact",
 ) -> GeoManager:
-    """Wrap a specimen macro in a compact zero-overlap physical chamber with ETD/InLens/BSE."""
+    """Wrap a specimen macro in a compact or SEMVision G10e zero-overlap physical chamber."""
     wafer_bot_z = float(specimen.bottom_z_nm)
     # Infer generous specimen horizontal half-extent so stage & chamber never clip specimen
     half_xy = 300.0
@@ -226,7 +230,13 @@ def _wrap_with_compact_chamber(
     }
     if chamber_cfg:
         defaults.update(dict(chamber_cfg))
+    model_key = str(chamber_model).strip().lower()
+    if model_key not in ("compact", "g10", "g10e"):
+        raise _CLIError(f"Unsupported chamber model {chamber_model!r}; expected 'compact' or 'g10e'")
     try:
+        if model_key in ("g10", "g10e"):
+            chamber_g10 = SEMVisionG10ChamberBuilder(**defaults)
+            return chamber_g10.build(specimen=specimen)
         chamber = ChamberBuilder(**defaults)
         return chamber.build(specimen=specimen)
     except (TypeError, ValueError) as exc:
@@ -237,13 +247,16 @@ def build_geometry_from_spec(
     preset: str = "trench",
     *,
     with_chamber: bool = True,
+    chamber_model: str = "compact",
     params: Mapping[str, Any] | None = None,
     chamber_params: Mapping[str, Any] | None = None,
 ) -> tuple[GeoManager, Any]:
     """Build a ``(GeoManager, specimen_macro)`` pair from a preset name and optional params."""
     specimen = _instantiate_specimen(preset, params)
     if with_chamber:
-        return _wrap_with_compact_chamber(specimen, chamber_params), specimen
+        return _wrap_with_compact_chamber(
+            specimen, chamber_params, chamber_model=chamber_model
+        ), specimen
     return specimen.build(), specimen
 
 
@@ -253,6 +266,7 @@ def _parse_detector_list(
     etd_grid_bias_V: float | None = None,
     etd_bandwidth_MHz: float | None = None,
     inlens_retarding_V: float | None = None,
+    default_bse_low_angle: int = 0,
 ) -> list[DetectorSpec]:
     if raw_specs is None:
         items: list[Any] = ["etd", "inlens", "bse_ssd"]
@@ -294,6 +308,8 @@ def _parse_detector_list(
             except (TypeError, ValueError) as exc:
                 raise _CLIError(f"Invalid InLens configuration: {exc}") from exc
         elif det_type in ("bse_ssd", "bse", "ssd"):
+            if default_bse_low_angle > 0:
+                cfg_kwargs.setdefault("n_low_angle", int(default_bse_low_angle))
             try:
                 detectors.append(SegmentedBSEDetector(BSESSDConfig(**cfg_kwargs)))
             except (TypeError, ValueError) as exc:
@@ -502,14 +518,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if backend not in ("auto", "cpu", "cuda", "cudasim"):
         raise _CLIError(f"Unsupported backend {backend!r}; expected 'auto', 'cpu', 'cuda', or 'cudasim'")
 
+    chamber_model = str(
+        getattr(args, "chamber_model", None) or geo_cfg.get("chamber_model", "compact")
+    ).strip().lower()
+
+    export_g10e_html = getattr(args, "export_g10e_html", None)
     record_trajectories = bool(
         args.record_trajectories
         or transport_cfg.get("record_trajectories", False)
         or args.export_html is not None
+        or export_g10e_html is not None
     )
 
     det_source = args.detectors if args.detectors is not None else cfg.get("detectors")
-    detectors = _parse_detector_list(det_source)
+    default_low = 2 if (with_chamber and chamber_model in ("g10", "g10e")) else 0
+    detectors = _parse_detector_list(det_source, default_bse_low_angle=default_low)
 
     scan_config = make_scan_config(
         nx=nx,
@@ -527,6 +550,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     mgr, specimen = build_geometry_from_spec(
         preset,
         with_chamber=with_chamber,
+        chamber_model=chamber_model,
         params=geo_cfg.get("params"),
         chamber_params=geo_cfg.get("chamber"),
     )
@@ -564,7 +588,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         record_trajectories=record_trajectories,
         backend=backend,
         seed=seed,
-        metadata={"geometry_preset": preset, "with_chamber": with_chamber},
+        metadata={
+            "geometry_preset": preset,
+            "with_chamber": with_chamber,
+            "chamber_model": chamber_model,
+        },
     )
 
     pipeline = SimulationPipeline(
@@ -612,9 +640,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
         p_html = render_scene_html(fig, args.export_html)
         saved_files["html"] = str(p_html)
 
+    if export_g10e_html:
+        p_g10e = build_g10e_viewer_html(
+            export_g10e_html,
+            geometry=mgr,
+            tracks=output.sim_result.tracks if record_trajectories else None,
+            beam_events=output.beam_events if record_trajectories else None,
+            vertices=output.sim_result.vertices if record_trajectories else None,
+            detector_hits=output.detector_hits if record_trajectories else None,
+            sem_image=output.sem_image,
+            field_source=charging_solver,
+            case_title=f"{preset} ({energy_eV:.0f} eV)",
+            recipe={
+                "energy_label": f"{energy_eV / 1000.0:.2f} kV" if energy_eV >= 1000.0 else f"{energy_eV:.0f} V",
+                "current_pA": round(float(beam_current_pA), 1),
+                "data_rate_MHz": round(1000.0 / float(scan_config.dwell_time_ns), 1),
+                "frames": int(n_frames),
+                "acc_mode": acc_mode.value.upper(),
+            },
+            default_tab="interact",
+        )
+        saved_files["g10e_html"] = str(p_g10e)
+
     summary = {
         "geometry": preset,
         "with_chamber": with_chamber,
+        "chamber_model": chamber_model,
         "backend": output.sim_result.metadata.get("active_backend", backend),
         "n_events": len(output.beam_events),
         "n_tracks": len(output.sim_result.tracks),
@@ -771,15 +822,23 @@ def _cmd_export_mesh(args: argparse.Namespace) -> int:
     else:
         with_chamber = bool(geo_cfg.get("with_chamber", False))
 
+    chamber_model = str(
+        getattr(args, "chamber_model", None) or geo_cfg.get("chamber_model", "compact")
+    ).strip().lower()
     resolution = _validate_positive_int("resolution", args.resolution)
     mgr, _specimen = build_geometry_from_spec(
         preset,
         with_chamber=with_chamber,
+        chamber_model=chamber_model,
         params=geo_cfg.get("params"),
         chamber_params=geo_cfg.get("chamber"),
     )
 
-    exported: dict[str, Any] = {"geometry": preset, "with_chamber": with_chamber}
+    exported: dict[str, Any] = {
+        "geometry": preset,
+        "with_chamber": with_chamber,
+        "chamber_model": chamber_model,
+    }
     if args.output:
         out_path = Path(args.output)
         ext = out_path.suffix.lower()
@@ -922,8 +981,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--geometry", type=str, default=None, help=f"Geometry preset ({', '.join(GEOMETRY_PRESETS)})")
     p_run.add_argument("--preset", type=str, default=None, help="Shorthand alias for --geometry (including 'quickstart')")
     chamber_grp = p_run.add_mutually_exclusive_group()
-    chamber_grp.add_argument("--with-chamber", dest="with_chamber", action="store_true", default=None, help="Wrap specimen in compact physical chamber (default)")
+    chamber_grp.add_argument("--with-chamber", dest="with_chamber", action="store_true", default=None, help="Wrap specimen in physical chamber (default)")
     chamber_grp.add_argument("--no-chamber", dest="with_chamber", action="store_false", default=None, help="Simulate bare specimen without chamber")
+    p_run.add_argument("--chamber-model", type=str, default=None, help="Chamber CAD model ('compact' or 'g10e')")
     p_run.add_argument("--nx", type=int, default=None, help="Scan width in pixels")
     p_run.add_argument("--ny", type=int, default=None, help="Scan height in pixels")
     p_run.add_argument("--pixel-size", type=float, default=None, help="Pixel size in nm (0.1–10+ nm/px)")
@@ -947,6 +1007,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--export-tiff", type=str, default=None, help="Also export lossless 16-bit TIFF")
     p_run.add_argument("--export-png", type=str, default=None, help="Also export 16-bit PNG")
     p_run.add_argument("--export-html", type=str, default=None, help="Also export interactive 3D Plotly HTML")
+    p_run.add_argument("--export-g10e-html", type=str, default=None, help="Also export standalone Three.js SEMVision G10e 3D Atlas + Live SEM Display HTML")
     p_run.add_argument("--json", action="store_true", help="Output structured JSON summary")
     p_run.set_defaults(handler=_cmd_run)
 
@@ -980,6 +1041,7 @@ def build_parser() -> argparse.ArgumentParser:
     m_ch_grp = p_mesh.add_mutually_exclusive_group()
     m_ch_grp.add_argument("--with-chamber", dest="with_chamber", action="store_true", default=None, help="Include surrounding SEM chamber")
     m_ch_grp.add_argument("--no-chamber", dest="with_chamber", action="store_false", default=None, help="Export specimen only (default)")
+    p_mesh.add_argument("--chamber-model", type=str, default=None, help="Chamber CAD model ('compact' or 'g10e')")
     p_mesh.add_argument("--output", type=str, default=None, help="Output file (.stl, .obj, .glb, .vtp, .html)")
     p_mesh.add_argument("--per-volume-dir", type=str, default=None, help="Export one mesh file per volume into directory")
     p_mesh.add_argument("--per-volume-fmt", type=str, default=".stl", help="Per-volume format (.stl, .obj, .glb, .vtp)")

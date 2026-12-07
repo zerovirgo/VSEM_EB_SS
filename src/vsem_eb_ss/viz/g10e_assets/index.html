@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#10161c">
+  <meta name="description" content="Applied Materials SEMVision G10e 三維機台組裝、奈米試片電子軌跡與多視角模擬影像工作台 (VSEM_EB_SS)">
+  <title>SEM Atlas · SEMVision G10e 三維模擬與檢測工作台</title>
+  <link rel="stylesheet" href="viewer.css">
+  <script defer src="vendor/three.min.js"></script>
+  <script defer src="vendor/OrbitControls.js"></script>
+  <script defer src="vendor/RoomEnvironment.js"></script>
+  <script defer src="vendor/BufferGeometryUtils.js"></script>
+  <script defer src="vendor/GLTFExporter.js"></script>
+  <script defer src="chassis.js"></script>
+  <script defer src="column.js"></script>
+  <script defer src="engine.js"></script>
+  <script defer src="icons.js"></script>
+  <script defer src="sim_data.js"></script>
+  <script defer src="viewer.js"></script>
+</head>
+<body>
+<div id="app">
+  <header class="app-head">
+    <div class="identity"><span class="brand-mark" data-icon="brand"></span><span class="wordmark">SEM <b>Atlas</b></span></div>
+    <span class="header-line"></span><span class="workspace-name">SEMVision G10e · VSEM_EB_SS 模擬工作台</span>
+    <div class="head-actions">
+      <button class="text-btn" id="sampleQuickBtn" title="切換只看試片：1:1 奈米試片與單點電子軌跡／吸收／探測器去向分析 (S)"><span data-icon="sample"></span><span>只看試片 · 電子互動</span></button>
+      <button class="text-btn" id="nanoQuickBtn" title="切換晶圓載台奈米疊圖與 3D 軌跡 (N)"><span data-icon="nano"></span><span>晶圓疊圖</span></button>
+      <button class="text-btn" id="guide"><span data-icon="book"></span><span>模型說明</span></button>
+      <button class="solid-btn" id="export"><span data-icon="download"></span><span>匯出模型 / 影像</span></button>
+    </div>
+  </header>
+  <main class="workspace">
+    <aside class="sidebar" id="sidebar" aria-label="模型與模擬檢視面板">
+      <nav class="tabs" aria-label="檢視面板">
+        <button class="tab active" id="treeTab" aria-pressed="true"><span data-icon="tree"></span>模型結構</button>
+        <button class="tab" id="modeTab" aria-pressed="false"><span data-icon="modes"></span>成像模式</button>
+        <button class="tab" id="simTab" aria-pressed="false"><span data-icon="sim"></span>模擬影像</button>
+        <button class="tab" id="interactTab" aria-pressed="false"><span data-icon="sample"></span>電子互動</button>
+        <button class="mobile-close icon-button" id="closePanel" aria-label="關閉面板"><span data-icon="close"></span></button>
+      </nav>
+      <div id="treePanel" class="tree-panel">
+        <div class="search-box"><span data-icon="search"></span><input id="search" type="search" autocomplete="off" aria-label="搜尋元件名稱或材質" placeholder="搜尋元件名稱或材質"><kbd>/</kbd></div>
+        <div class="tree-head"><span>組裝階層</span><div class="tree-switches"><button class="multi-switch" id="multi" aria-pressed="false" title="連續點選以增減選取元件">多選</button><button class="tiny-btn" id="collapse" title="收合全部階層" aria-label="收合全部階層"><span data-icon="collapse"></span></button></div></div>
+        <div id="tree" class="tree" aria-label="元件階層"></div>
+        <section class="detail" aria-label="所選元件" id="details"></section>
+      </div>
+      <section id="modePanel" class="mode-panel" hidden aria-label="成像模式控制"></section>
+      <section id="simPanel" class="sim-panel" hidden aria-label="VSEM_EB_SS 模擬影像與微觀試片控制"></section>
+      <section id="interactPanel" class="sim-panel" hidden aria-label="試片與電子互動追蹤面板"></section>
+    </aside>
+    <div id="shade" class="shade" hidden></div>
+    <section class="stage has-pip" id="stage" aria-label="三維模型視窗">
+      <canvas id="scene" aria-label="可旋轉、縮放及選取元件的 SEM 三維模型" tabindex="0"></canvas>
+      <div class="view-title">
+        <div class="equipment-kind"><i></i> <span id="stageBannerEyebrow">DEFECT REVIEW &amp; EBI SEM</span></div>
+        <h1 id="stageBannerTitle">SEMVision <strong>G10e</strong></h1>
+        <div class="subtitle" id="stageBannerSub">晶圓缺陷複檢<span> / </span>多視角電子束模擬與量測</div>
+      </div>
+      <div class="view-actions">
+        <button class="hud-button mobile-panel-toggle" id="openPanel"><span data-icon="panel"></span>面板</button>
+        <button class="hud-button active-hud" id="pipToggle" title="顯示或隱藏左下即時 SEM 模擬縮圖 (M)"><span data-icon="sim"></span><span>即時影像窗</span></button>
+        <div class="popover-wrap"><button class="hud-button" id="viewBtn" aria-expanded="false"><span data-icon="cube"></span><span id="viewName">等角視圖</span><span class="chev" data-icon="down"></span></button>
+          <div class="popup-menu view-menu" id="viewMenu" hidden></div></div>
+        <button class="hud-button icon-only" id="fullscreen" title="全螢幕" aria-label="全螢幕"><span data-icon="screen"></span></button>
+      </div>
+      <div id="sampleHudBadge" class="sample-hud-badge" hidden></div>
+      <div id="markers" class="markers"></div>
+      <div id="pipCard" class="pip-card" aria-label="即時 SEM 模擬預覽">
+        <div class="pip-head"><strong id="pipTitle">SEM 即時模擬</strong><button class="tiny-btn" id="pipExpand" title="展開模擬影像面板"><span data-icon="sliders"></span></button></div>
+        <div class="pip-canvas-wrap" id="pipCanvasWrap" title="點擊放大檢視模擬 SEM 影像"><canvas id="pipCanvas" width="256" height="256"></canvas></div>
+        <div class="pip-foot"><span id="pipChannel">InLens</span><span id="pipSNR">SNR —</span></div>
+      </div>
+      <div class="load-state" id="loadState" role="status"><span class="spinner"></span>正在組裝三維模型…</div>
+      <div class="viewport-tools" aria-label="視角工具">
+        <button data-action="orbit" class="tool active" title="旋轉視角 (R)" aria-label="旋轉視角" aria-pressed="true"><span data-icon="orbit"></span></button>
+        <button data-action="pan" class="tool" title="平移 (H)" aria-label="平移" aria-pressed="false"><span data-icon="pan"></span></button>
+        <i></i>
+        <button data-action="zoomIn" class="tool" title="放大 (+)" aria-label="放大"><span data-icon="plus"></span></button>
+        <button data-action="zoomOut" class="tool" title="縮小 (−)" aria-label="縮小"><span data-icon="minus"></span></button>
+        <button data-action="fit" class="tool" title="符合視窗 (F)" aria-label="符合視窗"><span data-icon="fit"></span></button>
+        <i></i>
+        <button data-action="sample" class="tool subtle" title="只看試片與電子互動 (S)" aria-label="只看試片與電子互動" aria-pressed="false"><span data-icon="sample"></span></button>
+        <button data-action="nano" class="tool subtle" title="晶圓載台微觀疊圖 (N)" aria-label="晶圓載台微觀疊圖" aria-pressed="false"><span data-icon="nano"></span></button>
+        <button data-action="tags" class="tool active subtle" title="元件標示 (L)" aria-label="元件標示" aria-pressed="true"><span data-icon="tag"></span></button>
+        <button data-action="grid" class="tool active subtle" title="地面格線 (G)" aria-label="地面格線" aria-pressed="true"><span data-icon="grid"></span></button>
+      </div>
+      <div class="axis-box" aria-label="模型座標軸"><svg id="axes" viewBox="0 0 78 74" aria-hidden="true"></svg></div>
+      <div class="scale-box"><b id="scaleLabel">mm</b><span id="scaleRule"></span></div>
+      <div class="viewport-bottom" id="viewportBottom">
+        <div class="assembly-controls">
+          <div class="popover-wrap"><button class="control-label" id="explodeScope" aria-expanded="false" title="選擇整機或選取元件來分解"><span data-icon="layers"></span><span id="explodeName">分解檢視</span><span class="chev" data-icon="down"></span></button><div class="popup-menu above scope-menu" id="scopeMenu" hidden></div></div>
+          <input type="range" min="0" max="100" value="0" step="1" id="explode" aria-label="分解程度"><output for="explode" id="explodeValue">0%</output>
+          <button class="reset-explode" id="assemble" title="重新組裝" aria-label="重新組裝"><span data-icon="reset"></span></button>
+        </div>
+        <div class="popover-wrap appearance-wrap"><button class="hud-button" id="appearance" aria-expanded="false"><span data-icon="cut"></span><span id="appearanceName">剖視組裝</span><span class="chev" data-icon="down"></span></button><div id="appearanceMenu" class="popup-menu above" hidden></div></div>
+      </div>
+    </section>
+  </main>
+  <footer class="status"><div class="status-left"><i class="online-dot"></i><span id="engineState">模型載入中</span><span class="status-divider"></span><span id="counts">—</span></div>
+    <div class="status-help"><span data-icon="mouse"></span>拖曳旋轉<span class="dot-sep">·</span>滾輪縮放<span class="dot-sep">·</span>S 只看試片<span class="dot-sep">·</span>N 載台疊圖<span class="dot-sep">·</span>Shift 多選<button class="footer-key" id="keys" aria-label="鍵盤操作" title="鍵盤操作"><span data-icon="keyboard"></span></button></div>
+  </footer>
+</div>
+<dialog id="dialog"><div class="dialog-head"><h2 id="dialogTitle"></h2><button id="dialogClose" class="icon-button" aria-label="關閉"><span data-icon="close"></span></button></div><div id="dialogBody"></div></dialog>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<noscript>請啟用 JavaScript 以操作三維模型與模擬影像。</noscript>
+</body></html>

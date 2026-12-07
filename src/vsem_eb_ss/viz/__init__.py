@@ -21,6 +21,13 @@ from vsem_eb_ss.viz.exporters import (
     export_vtp,
     write_vtp_polydata,
 )
+from vsem_eb_ss.viz.g10e_viewer import (
+    G10eViewerBuilder,
+    build_g10e_viewer_html,
+    export_g10e_project_dir,
+    serialize_g10e_case,
+    serialize_sem_condition,
+)
 from vsem_eb_ss.viz.image2d import (
     LUT_COLORMAPS,
     ScaleBarSpec,
@@ -50,6 +57,7 @@ from vsem_eb_ss.viz.scene3d import (
 
 __all__ = [
     "CATEGORY_COLORS",
+    "G10eViewerBuilder",
     "LUT_COLORMAPS",
     "MATERIAL_COLORS",
     "ROLE_STYLE",
@@ -58,9 +66,11 @@ __all__ = [
     "ScaleBarSpec",
     "Scene3DBuilder",
     "build_3d_scene",
+    "build_g10e_viewer_html",
     "build_scene3d",
     "compute_scale_bar",
     "decimate_trajectory",
+    "export_g10e_project_dir",
     "export_geometry_meshes",
     "export_geometry_per_volume",
     "export_glb",
@@ -81,5 +91,7 @@ __all__ = [
     "save_figure",
     "save_png",
     "save_tiff16",
+    "serialize_g10e_case",
+    "serialize_sem_condition",
     "write_vtp_polydata",
 ]

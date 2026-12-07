@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from vsem_eb_ss.geometry.cd_metrology_cases import (
+    BEOLCDSEMDamasceneTrenchSpecimen,
+    FEOLCDSEMOrthoBarSpecimen,
+    build_cd_metrology_chamber_geometry,
+)
 from vsem_eb_ss.geometry.navigator import (
     CompiledGeometry,
     Navigator,
@@ -20,12 +25,14 @@ from vsem_eb_ss.geometry.semiconductor import (
     DefectParticle,
     FinFET,
     MetalLine,
+    SEMVisionG10ChamberBuilder,
     Trench,
     Via,
     VolumeRole,
     WaferStack,
     build_bse_comp_topo_test_wafer,
     build_chamber_geometry,
+    build_g10_chamber_geometry,
     build_pvc_via_pair,
 )
 from vsem_eb_ss.geometry.shapes import (
@@ -88,11 +95,14 @@ __all__ = [
     "rotation_z_matrix",
     "translation_matrix",
     # semiconductor & chamber
+    "BEOLCDSEMDamasceneTrenchSpecimen",
     "ChamberBuilder",
     "ContactHole",
     "DefectParticle",
+    "FEOLCDSEMOrthoBarSpecimen",
     "FinFET",
     "MetalLine",
+    "SEMVisionG10ChamberBuilder",
     "SRAMBEOLM0Specimen",
     "SRAMMEOLSpecimen",
     "Trench",
@@ -100,7 +110,9 @@ __all__ = [
     "VolumeRole",
     "WaferStack",
     "build_bse_comp_topo_test_wafer",
+    "build_cd_metrology_chamber_geometry",
     "build_chamber_geometry",
+    "build_g10_chamber_geometry",
     "build_pvc_via_pair",
     "build_sram_chamber_geometry",
     # navigator

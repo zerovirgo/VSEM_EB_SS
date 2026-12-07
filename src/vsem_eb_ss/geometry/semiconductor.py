@@ -1589,6 +1589,743 @@ def build_chamber_geometry(
     return chamber.build(specimen=specimen)
 
 
+@dataclass
+class SEMVisionG10ChamberBuilder:
+    """High-fidelity zero-overlap physical SEMVision G10/G10e chamber & electron column assembly.
+
+    Upgrades :class:`ChamberBuilder` based on the engineering CAD architecture of
+    ``SEM_3D_Project_G10e`` (``column.js`` + ``chassis.js``), modeling:
+    1. Specimen chamber weldment (wall, bottom/top plates, quartz optical navigation viewport).
+    2. Multi-layer precision stage with ``Si3N4``/ceramic electrostatic chuck (ESC), metrology
+       base, and isolated specimen bias terminal.
+    3. Tapered conical ``W`` objective pole nose, magnetic yoke, ``Cu`` excitation winding,
+       grounded ``W`` beam liner bore, octopole stigmator ring, and ``TiN`` aperture strip.
+    4. Side-mounted tilted Everhart-Thornley SE chain (``detector_id=0``): biased collector
+       grid ring + Faraday housing + ``Au``-coated scintillator + ``SiO2`` quartz light guide.
+    5. Through-the-Lens / In-Lens annular Top-SE detector (``detector_id=1``) + electrostatic
+       beam booster sleeve inside the objective bore.
+    6. Elluminator™ segmented annular Si PIN BSE head (``detector_id=2``, ``segment_id=0..N-1``)
+       with inter-sector guard-ring kerf gaps, ceramic carrier backing, plus optional Front/Rear
+       grazing low-angle satellite Si PIN BSE diodes (``segment_id=N, N+1``) and mounts.
+    7. Opposing off-axis ACC charge-control flood gun (housing, ``W`` emitter, ``Au`` control
+       electrode) and annular surface-field control ring above the wafer.
+    """
+
+    working_distance_nm: float = 5.0e6
+    chamber_radius_nm: float = 1.5e7
+    wall_thickness_nm: float = 1.0e6
+    chamber_bottom_z_nm: float = -3.0e6
+    chamber_top_z_nm: float = 1.0e7
+    stage_radius_nm: float = 5.0e6
+    stage_thickness_nm: float = 1.0e6
+    wafer_bottom_z_nm: float = -1000.0
+    pole_piece_inner_radius_nm: float = 1.0e6
+    pole_piece_outer_radius_nm: float = 4.0e6
+    pole_piece_height_nm: float = 2.0e6
+    wall_material: str | GeoMaterial = "Al"
+    stage_material: str | GeoMaterial = "Al"
+    esc_material: str | GeoMaterial = "Si3N4"
+    pole_piece_material: str | GeoMaterial = "W"
+    coil_material: str | GeoMaterial = "Cu"
+    aperture_material: str | GeoMaterial = "TiN"
+    etd_housing_material: str | GeoMaterial = "Al"
+    etd_scint_material: str | GeoMaterial = "Au"
+    lightguide_material: str | GeoMaterial = "SiO2"
+    inlens_material: str | GeoMaterial = "Si"
+    bse_material: str | GeoMaterial = "Si"
+    bse_carrier_material: str | GeoMaterial = "SiO2"
+    bse_n_quadrants: int = 4
+    bse_n_rings: int = 1
+    bse_sector_kerf_deg: float = 3.0
+    include_low_angle_bse: bool = True
+    include_acc_flood_gun: bool = True
+    include_surface_electrode: bool = True
+    etd_grid_bias_V: float = 300.0
+    inlens_bias_V: float = 0.0
+    specimen_bias_V: float = 0.0
+    surface_electrode_bias_V: float = 0.0
+    inlens_r_min_frac: float = 0.35
+    inlens_r_max_frac: float = 0.82
+    etd_radius_scale: float = 1.0
+    low_angle_bse_scale: float = 1.0
+    low_angle_bse_radial_frac: float = 0.64
+
+    def __post_init__(self) -> None:
+        if any(
+            not math.isfinite(float(v))
+            for v in (
+                self.working_distance_nm,
+                self.chamber_radius_nm,
+                self.wall_thickness_nm,
+                self.chamber_bottom_z_nm,
+                self.chamber_top_z_nm,
+                self.stage_radius_nm,
+                self.stage_thickness_nm,
+                self.wafer_bottom_z_nm,
+                self.pole_piece_inner_radius_nm,
+                self.pole_piece_outer_radius_nm,
+                self.pole_piece_height_nm,
+                self.bse_sector_kerf_deg,
+                self.etd_grid_bias_V,
+                self.inlens_bias_V,
+                self.specimen_bias_V,
+                self.surface_electrode_bias_V,
+                self.inlens_r_min_frac,
+                self.inlens_r_max_frac,
+                self.etd_radius_scale,
+                self.low_angle_bse_scale,
+                self.low_angle_bse_radial_frac,
+            )
+        ):
+            raise ValueError("All SEMVisionG10ChamberBuilder numeric parameters must be finite")
+        if self.working_distance_nm <= 0.0 or self.chamber_radius_nm <= 0.0 or self.wall_thickness_nm <= 0.0:
+            raise ValueError("Chamber dimensions must be positive")
+        if self.etd_radius_scale <= 0.0 or self.low_angle_bse_scale <= 0.0:
+            raise ValueError("Detector aperture scale factors must be positive")
+        if not (0.25 <= self.low_angle_bse_radial_frac <= 0.82):
+            raise ValueError("low_angle_bse_radial_frac must lie in [0.25, 0.82]")
+        if self.stage_radius_nm <= 0.0 or self.stage_thickness_nm <= 0.0 or self.pole_piece_height_nm <= 0.0:
+            raise ValueError("Stage and pole piece dimensions must be positive")
+        if self.pole_piece_inner_radius_nm <= 0.0 or self.pole_piece_outer_radius_nm <= self.pole_piece_inner_radius_nm:
+            raise ValueError("Pole piece requires 0 < inner_radius < outer_radius")
+        if self.pole_piece_outer_radius_nm >= 0.92 * self.chamber_radius_nm:
+            raise ValueError("Pole piece outer radius must fit inside chamber_radius_nm")
+        if self.stage_radius_nm >= 0.92 * self.chamber_radius_nm:
+            raise ValueError("Stage radius must fit inside chamber_radius_nm")
+        if self.chamber_bottom_z_nm >= self.wafer_bottom_z_nm - self.stage_thickness_nm:
+            raise ValueError("chamber_bottom_z_nm must lie below the specimen stage")
+        if self.bse_n_quadrants < 1 or self.bse_n_rings < 1:
+            raise ValueError("BSE detector requires bse_n_quadrants >= 1 and bse_n_rings >= 1")
+        max_kerf = (360.0 / self.bse_n_quadrants) * 0.5 if self.bse_n_quadrants > 1 else 0.0
+        if self.bse_sector_kerf_deg < 0.0 or (self.bse_n_quadrants > 1 and self.bse_sector_kerf_deg >= max_kerf):
+            raise ValueError(f"bse_sector_kerf_deg must be in [0, {max_kerf:.2f})")
+        if not (0.0 < self.inlens_r_min_frac < self.inlens_r_max_frac <= 0.92):
+            raise ValueError(
+                "inlens_r_min_frac and inlens_r_max_frac must satisfy "
+                f"0 < r_min_frac < r_max_frac <= 0.92, got ({self.inlens_r_min_frac}, {self.inlens_r_max_frac})"
+            )
+        min_top_z = self.working_distance_nm + self.pole_piece_height_nm + 0.35 * self.working_distance_nm
+        if self.chamber_top_z_nm <= min_top_z:
+            raise ValueError(f"chamber_top_z_nm ({self.chamber_top_z_nm}) must exceed {min_top_z}")
+        for m in (
+            self.wall_material,
+            self.stage_material,
+            self.esc_material,
+            self.pole_piece_material,
+            self.coil_material,
+            self.aperture_material,
+            self.etd_housing_material,
+            self.etd_scint_material,
+            self.lightguide_material,
+            self.inlens_material,
+            self.bse_material,
+            self.bse_carrier_material,
+        ):
+            _resolve_material(m)
+
+    @property
+    def total_bse_segments(self) -> int:
+        return self.bse_n_rings * self.bse_n_quadrants + (2 if self.include_low_angle_bse else 0)
+
+    def etd_collector_geometry_nm(self) -> tuple[tuple[float, float, float], float]:
+        """Return ``((etd_x_nm, 0.0, etd_z_nm), etd_scint_radius_nm)`` for DetectorEField coupling."""
+        r_ch = float(self.chamber_radius_nm)
+        wd = float(self.working_distance_nm)
+        etd_x = 0.68 * r_ch
+        etd_z = 0.50 * wd
+        base_r = min(0.085 * r_ch, 0.18 * wd)
+        etd_r = min(0.22 * r_ch, base_r * float(self.etd_radius_scale))
+        return (etd_x, 0.0, etd_z), 0.72 * etd_r
+
+    def build(
+        self,
+        specimen: Any | None = None,
+    ) -> GeoManager:
+        wafer_bot_z = self.wafer_bottom_z_nm
+        if specimen is not None:
+            wafer_bot_z = float(specimen.bottom_z_nm)
+            if self.chamber_bottom_z_nm >= wafer_bot_z - self.stage_thickness_nm:
+                raise ValueError("Specimen bottom extends into chamber bottom plate")
+
+        r_ch = float(self.chamber_radius_nm)
+        tw = float(self.wall_thickness_nm)
+        z_bot = float(self.chamber_bottom_z_nm)
+        z_top = float(self.chamber_top_z_nm)
+        wd = float(self.working_distance_nm)
+        r_pp_in = float(self.pole_piece_inner_radius_nm)
+        r_pp_out = float(self.pole_piece_outer_radius_nm)
+        h_pp = float(self.pole_piece_height_nm)
+        st_r = float(self.stage_radius_nm)
+        st_t = float(self.stage_thickness_nm)
+
+        world_half_xy = r_ch + tw + 0.16 * r_ch
+        world_half_z = max(abs(z_bot - tw), abs(z_top + tw)) + 0.12 * r_ch
+
+        mgr = GeoManager(name="SEMVisionG10Chamber")
+        vac_med = _ensure_vacuum_medium(mgr)
+        world = GeoVolume(
+            name="World",
+            shape=Box(2.0 * world_half_xy, 2.0 * world_half_xy, 2.0 * world_half_z),
+            medium=vac_med,
+            metadata={"role": int(VolumeRole.VACUUM)},
+        )
+        mgr.set_top_volume(world)
+
+        wall_med = _make_medium(mgr, "Med_G10_ChamberWall", self.wall_material, charging_enabled=False)
+        stage_med = _make_medium(mgr, "Med_G10_StageBase", self.stage_material, charging_enabled=False)
+        esc_med = _make_medium(
+            mgr,
+            "Med_G10_ESC_Chuck",
+            self.esc_material,
+            is_floating_conductor=False,
+            bias_voltage_V=float(self.specimen_bias_V),
+            charging_enabled=False,
+        )
+        bias_pin_med = _make_medium(
+            mgr,
+            "Med_G10_BiasPin",
+            "Au",
+            is_floating_conductor=False,
+            bias_voltage_V=float(self.specimen_bias_V),
+            charging_enabled=False,
+        )
+        pp_med = _make_medium(mgr, "Med_G10_PolePiece", self.pole_piece_material, charging_enabled=False)
+        coil_med = _make_medium(mgr, "Med_G10_ExcitationCoil", self.coil_material, charging_enabled=False)
+        ap_med = _make_medium(mgr, "Med_G10_Aperture", self.aperture_material, charging_enabled=False)
+        ctrl_ring_med = _make_medium(
+            mgr,
+            "Med_G10_SurfaceElectrode",
+            self.aperture_material,
+            is_floating_conductor=False,
+            bias_voltage_V=float(self.surface_electrode_bias_V),
+            charging_enabled=False,
+        )
+        etd_grid_med = _make_medium(
+            mgr,
+            "Med_G10_ETD_Grid",
+            self.pole_piece_material,
+            is_floating_conductor=False,
+            bias_voltage_V=float(self.etd_grid_bias_V),
+            charging_enabled=False,
+        )
+        etd_house_med = _make_medium(
+            mgr, "Med_G10_ETD_Housing", self.etd_housing_material, charging_enabled=False
+        )
+        lg_med = _make_medium(mgr, "Med_G10_LightGuide", self.lightguide_material, charging_enabled=False)
+        etd_scint_med = _make_medium(
+            mgr,
+            "Med_G10_ETD_Scintillator",
+            self.etd_scint_material,
+            is_sensitive_detector=True,
+            detector_id=0,
+            bias_voltage_V=float(self.etd_grid_bias_V),
+            charging_enabled=False,
+        )
+        inlens_med = _make_medium(
+            mgr,
+            "Med_G10_InLens_Detector",
+            self.inlens_material,
+            is_sensitive_detector=True,
+            detector_id=1,
+            bias_voltage_V=float(self.inlens_bias_V),
+            charging_enabled=False,
+        )
+        bse_carrier_med = _make_medium(
+            mgr, "Med_G10_BSE_Carrier", self.bse_carrier_material, charging_enabled=False
+        )
+        bse_med = _make_medium(
+            mgr,
+            "Med_G10_BSE_Detector",
+            self.bse_material,
+            is_sensitive_detector=True,
+            detector_id=2,
+            charging_enabled=False,
+        )
+
+        # 1. Specimen Chamber Weldment + Optical Navigation Viewport
+        ch_h = z_top - z_bot
+        world.add_node(
+            GeoVolume(
+                "Chamber_Wall",
+                Tube(r_max=r_ch + tw, r_min=r_ch, dz=ch_h),
+                wall_med,
+                metadata={"role": int(VolumeRole.CHAMBER_WALL), "g10_part": "chamber-weldment"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, 0.5 * (z_bot + z_top)),
+        )
+        world.add_node(
+            GeoVolume(
+                "Chamber_BottomPlate",
+                Tube(r_max=r_ch + tw, r_min=0.0, dz=tw),
+                wall_med,
+                metadata={"role": int(VolumeRole.CHAMBER_WALL), "g10_part": "chamber-weldment"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, z_bot - 0.5 * tw),
+        )
+        world.add_node(
+            GeoVolume(
+                "Chamber_TopPlate",
+                Tube(r_max=r_ch + tw, r_min=r_pp_in, dz=tw),
+                wall_med,
+                metadata={"role": int(VolumeRole.CHAMBER_WALL), "g10_part": "chamber-right-wall"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, z_top + 0.5 * tw),
+        )
+        vp_thick = 0.35 * tw
+        vp_radius = min(0.12 * r_ch, 0.25 * ch_h)
+        world.add_node(
+            GeoVolume(
+                "Optical_Navigation_Viewport",
+                Tube(r_max=vp_radius, r_min=0.0, dz=vp_thick),
+                lg_med,
+                metadata={"role": int(VolumeRole.CHAMBER_WALL), "g10_part": "aux-viewport"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, -(r_ch + tw + 0.65 * vp_thick), 0.55 * wd)
+            @ rotation_x_matrix(90.0),
+        )
+
+        # 2. Multi-Layer Precision Stage + Ceramic ESC + Specimen Bias Terminal
+        z_gap_st = max(1.0e-2, 0.02 * st_t)
+        esc_h = 0.28 * st_t
+        base_h = 0.66 * st_t
+        esc_r = 0.88 * st_r
+        esc_z = wafer_bot_z - z_gap_st - 0.5 * esc_h
+        base_z = wafer_bot_z - 2.0 * z_gap_st - esc_h - 0.5 * base_h
+        world.add_node(
+            GeoVolume(
+                "ESC_CeramicChuck",
+                Tube(r_max=esc_r, r_min=0.0, dz=esc_h),
+                esc_med,
+                metadata={"role": int(VolumeRole.STAGE), "g10_part": "chuck"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, esc_z),
+        )
+        world.add_node(
+            GeoVolume(
+                "Stage_MetrologyBase",
+                Tube(r_max=st_r, r_min=0.0, dz=base_h),
+                stage_med,
+                metadata={"role": int(VolumeRole.STAGE), "g10_part": "stage-base"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, base_z),
+        )
+        pin_r = min(0.04 * st_r, 0.4 * (st_r - esc_r))
+        if pin_r > 1.0e-3:
+            world.add_node(
+                GeoVolume(
+                    "Specimen_BiasTerminal",
+                    Tube(r_max=pin_r, r_min=0.0, dz=0.85 * esc_h),
+                    bias_pin_med,
+                    metadata={"role": int(VolumeRole.STAGE), "g10_part": "chuck-bias"},
+                ),
+                copy_id=0,
+                transform_4x4=translation_matrix(esc_r + 0.55 * (st_r - esc_r), 0.0, esc_z),
+            )
+
+        # 3. SEMVision G10 Conical Objective Lens, Excitation Coil, Beam Liner, Stigmator & Aperture
+        h_nose = 0.34 * h_pp
+        z_gap_pp = 0.02 * h_pp
+        h_yoke = 0.64 * h_pp
+        dr_pp = r_pp_out - r_pp_in
+        r_nose_bot = r_pp_in + 0.48 * dr_pp
+        world.add_node(
+            GeoVolume(
+                "Objective_PoleNose",
+                Cone(
+                    r_bot=r_nose_bot,
+                    r_top=r_pp_out,
+                    dz=h_nose,
+                    r_in_bot=r_pp_in,
+                    r_in_top=r_pp_in,
+                ),
+                pp_med,
+                metadata={"role": int(VolumeRole.POLE_PIECE), "g10_part": "objective-nose"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, wd + 0.5 * h_nose),
+        )
+
+        yoke_z = wd + h_nose + z_gap_pp + 0.5 * h_yoke
+        r_liner_out = r_pp_in + 0.14 * dr_pp
+        r_coil_in = r_pp_in + 0.18 * dr_pp
+        r_coil_out = r_pp_in + 0.68 * dr_pp
+        r_yoke_in = r_pp_in + 0.72 * dr_pp
+        world.add_node(
+            GeoVolume(
+                "Beam_Liner_Tube",
+                Tube(r_max=r_liner_out, r_min=r_pp_in, dz=h_yoke),
+                pp_med,
+                metadata={"role": int(VolumeRole.APERTURE), "g10_part": "beam-tube"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, yoke_z),
+        )
+        world.add_node(
+            GeoVolume(
+                "Objective_ExcitationCoil",
+                Tube(r_max=r_coil_out, r_min=r_coil_in, dz=0.88 * h_yoke),
+                coil_med,
+                metadata={"role": int(VolumeRole.POLE_PIECE), "g10_part": "objective-coil"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, yoke_z),
+        )
+        world.add_node(
+            GeoVolume(
+                "Objective_MagneticYoke",
+                Tube(r_max=r_pp_out, r_min=r_yoke_in, dz=h_yoke),
+                pp_med,
+                metadata={"role": int(VolumeRole.POLE_PIECE), "g10_part": "objective-yoke"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, yoke_z),
+        )
+
+        # 4. Upper Column Bore: In-Lens / TTL Detector (id=1), Beam Booster, Octopole Stigmator & Aperture
+        z_upper_base = wd + h_pp + 0.04 * wd
+        avail_upper = z_top - z_upper_base
+        il_h = min(0.16 * wd, 0.30 * avail_upper)
+        il_z = z_upper_base + 0.5 * il_h
+        world.add_node(
+            GeoVolume(
+                "InLens_Detector",
+                Tube(
+                    r_max=self.inlens_r_max_frac * r_pp_in,
+                    r_min=self.inlens_r_min_frac * r_pp_in,
+                    dz=il_h,
+                ),
+                inlens_med,
+                metadata={
+                    "role": int(VolumeRole.DETECTOR),
+                    "detector_id": 1,
+                    "segment_id": 0,
+                    "g10_part": "inlens-detector",
+                },
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, il_z),
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 1, "segment_id": 0},
+        )
+        booster_r_in = 0.94 * r_pp_in
+        booster_r_out = r_pp_in + 0.12 * dr_pp
+        world.add_node(
+            GeoVolume(
+                "InLens_BeamBooster",
+                Tube(r_max=booster_r_out, r_min=booster_r_in, dz=0.85 * avail_upper),
+                ap_med,
+                metadata={"role": int(VolumeRole.APERTURE), "g10_part": "inlens-booster"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, z_upper_base + 0.45 * avail_upper),
+        )
+        stig_r_in = booster_r_out + 0.06 * dr_pp
+        stig_r_out = min(0.85 * r_pp_out, stig_r_in + 0.30 * dr_pp)
+        if stig_r_out > stig_r_in + 1.0e-3:
+            world.add_node(
+                GeoVolume(
+                    "Octopole_Stigmator",
+                    Tube(r_max=stig_r_out, r_min=stig_r_in, dz=0.22 * avail_upper),
+                    coil_med,
+                    metadata={"role": int(VolumeRole.APERTURE), "g10_part": "stigmator"},
+                ),
+                copy_id=0,
+                transform_4x4=translation_matrix(0.0, 0.0, z_upper_base + 0.52 * avail_upper),
+            )
+            world.add_node(
+                GeoVolume(
+                    "Column_Aperture_Strip",
+                    Tube(r_max=stig_r_out, r_min=stig_r_in, dz=0.08 * avail_upper),
+                    ap_med,
+                    metadata={"role": int(VolumeRole.APERTURE), "g10_part": "aperture-wheel"},
+                ),
+                copy_id=0,
+                transform_4x4=translation_matrix(0.0, 0.0, z_upper_base + 0.82 * avail_upper),
+            )
+
+        # 5. Side-Mounted Everhart-Thornley SE Detector Chain (+X, detector_id=0)
+        etd_x = 0.68 * r_ch
+        etd_z = 0.50 * wd
+        etd_r = min(0.22 * r_ch, min(0.085 * r_ch, 0.18 * wd) * float(self.etd_radius_scale))
+        etd_len = 0.82 * etd_r
+        etd_tilt = math.degrees(math.atan2(etd_x, etd_z))
+        etd_tf = translation_matrix(etd_x, 0.0, etd_z) @ rotation_y_matrix(etd_tilt)
+
+        world.add_node(
+            GeoVolume(
+                "ETD_CollectorGrid",
+                Tube(r_max=0.94 * etd_r, r_min=0.74 * etd_r, dz=0.08 * etd_len),
+                etd_grid_med,
+                metadata={"role": int(VolumeRole.APERTURE), "g10_part": "se-grid"},
+            ),
+            copy_id=0,
+            transform_4x4=etd_tf @ translation_matrix(0.0, 0.0, -0.58 * etd_len),
+        )
+        world.add_node(
+            GeoVolume(
+                "ETD_Housing",
+                Tube(r_max=etd_r, r_min=0.78 * etd_r, dz=etd_len),
+                etd_house_med,
+                metadata={"role": int(VolumeRole.DETECTOR_HOUSING), "g10_part": "se-pmt-shell"},
+            ),
+            copy_id=0,
+            transform_4x4=etd_tf,
+        )
+        world.add_node(
+            GeoVolume(
+                "ETD_Scintillator",
+                Tube(r_max=0.72 * etd_r, r_min=0.0, dz=0.18 * etd_len),
+                etd_scint_med,
+                metadata={
+                    "role": int(VolumeRole.DETECTOR),
+                    "detector_id": 0,
+                    "segment_id": 0,
+                    "g10_part": "se-scintillator",
+                },
+            ),
+            copy_id=0,
+            transform_4x4=etd_tf @ translation_matrix(0.0, 0.0, -0.22 * etd_len),
+            metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 0, "segment_id": 0},
+        )
+        world.add_node(
+            GeoVolume(
+                "ETD_LightGuide",
+                Tube(r_max=0.68 * etd_r, r_min=0.0, dz=0.42 * etd_len),
+                lg_med,
+                metadata={"role": int(VolumeRole.DETECTOR_HOUSING), "g10_part": "se-lightguide"},
+            ),
+            copy_id=0,
+            transform_4x4=etd_tf @ translation_matrix(0.0, 0.0, 0.22 * etd_len),
+        )
+
+        # 6. Elluminator™ Segmented Annular Si PIN BSE Head + Ceramic Carrier + Low-Angle Diodes (id=2)
+        bse_carrier_t = 0.028 * wd
+        bse_t = 0.042 * wd
+        bse_carrier_z = wd - 0.022 * wd - 0.5 * bse_carrier_t
+        bse_z = bse_carrier_z - 0.5 * bse_carrier_t - 0.008 * wd - 0.5 * bse_t
+        r_bse_in = r_pp_in
+        r_bse_out = max(r_pp_in + 0.15 * dr_pp, 0.94 * r_nose_bot)
+        world.add_node(
+            GeoVolume(
+                "BSE_CeramicCarrier",
+                Tube(r_max=1.03 * r_bse_out, r_min=r_bse_in, dz=bse_carrier_t),
+                bse_carrier_med,
+                metadata={"role": int(VolumeRole.DETECTOR_HOUSING), "g10_part": "bse-carrier"},
+            ),
+            copy_id=0,
+            transform_4x4=translation_matrix(0.0, 0.0, bse_carrier_z),
+        )
+
+        dr_ring = (r_bse_out - r_bse_in) / self.bse_n_rings
+        dphi_quad = 360.0 / self.bse_n_quadrants
+        half_kerf = 0.5 * self.bse_sector_kerf_deg if self.bse_n_quadrants > 1 else 0.0
+        for ring_idx in range(self.bse_n_rings):
+            r0 = r_bse_in + ring_idx * dr_ring
+            r1 = r0 + dr_ring
+            for quad_idx in range(self.bse_n_quadrants):
+                seg_id = ring_idx * self.bse_n_quadrants + quad_idx
+                p0 = quad_idx * dphi_quad + half_kerf
+                p1 = (quad_idx + 1) * dphi_quad - half_kerf
+                tag = ("a", "b", "c", "d")[quad_idx % 4]
+                seg_vol = GeoVolume(
+                    f"BSE_Seg_R{ring_idx}_Q{quad_idx}",
+                    Tube(r_max=r1, r_min=r0, dz=bse_t, phi_min_deg=p0, phi_max_deg=p1),
+                    bse_med,
+                    metadata={
+                        "role": int(VolumeRole.DETECTOR),
+                        "detector_id": 2,
+                        "segment_id": seg_id,
+                        "g10_part": f"bse-si-{tag}",
+                    },
+                )
+                world.add_node(
+                    seg_vol,
+                    copy_id=seg_id,
+                    transform_4x4=translation_matrix(0.0, 0.0, bse_z),
+                    metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 2, "segment_id": seg_id},
+                )
+
+        if self.include_low_angle_bse:
+            n_ann = self.bse_n_rings * self.bse_n_quadrants
+            la_y = float(self.low_angle_bse_radial_frac) * r_ch
+            la_z = 0.36 * wd
+            la_r = min(0.20 * r_ch, min(0.075 * r_ch, 0.16 * wd) * float(self.low_angle_bse_scale))
+            la_t = min(0.20 * la_r, 0.12 * wd)
+            for low_idx, (sign_y, label, g10_id) in enumerate(
+                ((1.0, "Front", "bse-front"), (-1.0, "Rear", "bse-rear"))
+            ):
+                seg_id = n_ann + low_idx
+                tilt_x = -sign_y * math.degrees(math.atan2(la_y, la_z))
+                la_tf = translation_matrix(0.0, sign_y * la_y, la_z) @ rotation_x_matrix(tilt_x)
+                world.add_node(
+                    GeoVolume(
+                        f"BSE_LowAngle_{label}",
+                        Tube(r_max=la_r, r_min=0.0, dz=la_t),
+                        bse_med,
+                        metadata={
+                            "role": int(VolumeRole.DETECTOR),
+                            "detector_id": 2,
+                            "segment_id": seg_id,
+                            "g10_part": g10_id,
+                        },
+                    ),
+                    copy_id=seg_id,
+                    transform_4x4=la_tf,
+                    metadata={"role": int(VolumeRole.DETECTOR), "detector_id": 2, "segment_id": seg_id},
+                )
+                world.add_node(
+                    GeoVolume(
+                        f"BSE_LowAngle_{label}_Carrier",
+                        Tube(r_max=1.08 * la_r, r_min=0.0, dz=1.2 * la_t),
+                        bse_carrier_med,
+                        metadata={"role": int(VolumeRole.DETECTOR_HOUSING), "g10_part": g10_id},
+                    ),
+                    copy_id=low_idx,
+                    transform_4x4=la_tf @ translation_matrix(0.0, 0.0, 1.35 * la_t),
+                )
+
+        # 7. Charge Control Subsystem: Opposing -X ACC Flood Gun + Annular Surface Field Ring
+        if self.include_acc_flood_gun:
+            acc_x = 0.68 * r_ch
+            acc_z = 0.52 * wd
+            acc_r = min(0.075 * r_ch, 0.16 * wd)
+            acc_len = 0.80 * acc_r
+            acc_tilt = -math.degrees(math.atan2(acc_x, acc_z))
+            acc_tf = translation_matrix(-acc_x, 0.0, acc_z) @ rotation_y_matrix(acc_tilt)
+
+            world.add_node(
+                GeoVolume(
+                    "ACC_ControlElectrode",
+                    Tube(r_max=0.88 * acc_r, r_min=0.24 * acc_r, dz=0.09 * acc_len),
+                    bias_pin_med,
+                    metadata={"role": int(VolumeRole.APERTURE), "g10_part": "acc-electrode"},
+                ),
+                copy_id=0,
+                transform_4x4=acc_tf @ translation_matrix(0.0, 0.0, -0.58 * acc_len),
+            )
+            world.add_node(
+                GeoVolume(
+                    "ACC_FloodGun_Housing",
+                    Tube(r_max=acc_r, r_min=0.76 * acc_r, dz=acc_len),
+                    etd_house_med,
+                    metadata={"role": int(VolumeRole.DETECTOR_HOUSING), "g10_part": "acc-gun"},
+                ),
+                copy_id=0,
+                transform_4x4=acc_tf,
+            )
+            world.add_node(
+                GeoVolume(
+                    "ACC_FloodEmitter",
+                    Tube(r_max=0.28 * acc_r, r_min=0.0, dz=0.46 * acc_len),
+                    pp_med,
+                    metadata={"role": int(VolumeRole.APERTURE), "g10_part": "acc-emitter"},
+                ),
+                copy_id=0,
+                transform_4x4=acc_tf @ translation_matrix(0.0, 0.0, 0.12 * acc_len),
+            )
+
+        if self.include_surface_electrode:
+            r_ctrl_in = max(1.12 * r_pp_in, 0.34 * r_ch)
+            r_ctrl_out = min(0.42 * r_ch, r_ctrl_in + 0.05 * r_ch)
+            if r_ctrl_out > r_ctrl_in + 1.0e-3:
+                world.add_node(
+                    GeoVolume(
+                        "Surface_Field_ControlRing",
+                        Tube(r_max=r_ctrl_out, r_min=r_ctrl_in, dz=0.032 * wd),
+                        ctrl_ring_med,
+                        metadata={"role": int(VolumeRole.APERTURE), "g10_part": "surface-electrode"},
+                    ),
+                    copy_id=0,
+                    transform_4x4=translation_matrix(0.0, 0.0, 0.72 * wd),
+                )
+
+        if specimen is not None:
+            specimen.build(manager=mgr, parent=world)
+
+        if mgr.top_volume is not None:
+            mgr.rebuild_tree()
+        return mgr
+
+
+def build_g10_chamber_geometry(
+    specimen_material: Any = "Au",
+    *,
+    specimen: Any | None = None,
+    specimen_width_nm: float = 400.0,
+    specimen_thickness_nm: float = 100.0,
+    working_distance_nm: float = 1200.0,
+    chamber_radius_nm: float = 3000.0,
+    etd_grid_bias_V: float = 300.0,
+    specimen_bias_V: float = 0.0,
+    surface_electrode_bias_V: float = 0.0,
+    bse_n_quadrants: int = 4,
+    bse_n_rings: int = 1,
+    include_low_angle_bse: bool = True,
+    include_acc_flood_gun: bool = True,
+    include_surface_electrode: bool = True,
+) -> GeoManager:
+    """Build a zero-overlap SEMVision G10/G10e chamber & electron column assembly."""
+    if (
+        specimen is None
+        and not isinstance(specimen_material, (str, GeoMaterial))
+        and hasattr(specimen_material, "build")
+    ):
+        specimen = specimen_material
+        specimen_material = "Au"
+
+    active_specimen = (
+        specimen
+        if specimen is not None
+        else WaferStack(
+            layers=[("Specimen", specimen_material, float(specimen_thickness_nm))],
+            width_x_nm=float(specimen_width_nm),
+            width_y_nm=float(specimen_width_nm),
+            world_margin_nm=200.0,
+        )
+    )
+    wafer_bot_z = float(active_specimen.bottom_z_nm)
+    eff_width_nm = float(specimen_width_nm)
+    for attr in ("width_x_nm", "width_y_nm", "wafer_width_nm", "wafer_width_x_nm", "wafer_width_y_nm"):
+        val = getattr(active_specimen, attr, None)
+        if val is not None:
+            eff_width_nm = max(eff_width_nm, float(val))
+    wd = float(working_distance_nm)
+    r_ch = max(float(chamber_radius_nm), eff_width_nm * 1.6)
+    tw = max(30.0, 0.07 * r_ch)
+    h_pp = max(24.0, 0.45 * wd)
+    r_pp_in = min(0.18 * r_ch, max(110.0, 0.22 * wd))
+    r_pp_out = min(0.46 * r_ch, max(r_pp_in + 120.0, 0.85 * wd))
+    stage_t = max(60.0, 0.16 * wd)
+    stage_r = min(0.56 * r_ch, max(eff_width_nm * 0.75, 0.36 * r_ch))
+    builder = SEMVisionG10ChamberBuilder(
+        working_distance_nm=wd,
+        chamber_radius_nm=r_ch,
+        wall_thickness_nm=tw,
+        chamber_bottom_z_nm=wafer_bot_z - stage_t - 0.45 * wd,
+        chamber_top_z_nm=wd + h_pp + 0.85 * wd,
+        stage_radius_nm=stage_r,
+        stage_thickness_nm=stage_t,
+        wafer_bottom_z_nm=wafer_bot_z,
+        pole_piece_inner_radius_nm=r_pp_in,
+        pole_piece_outer_radius_nm=r_pp_out,
+        pole_piece_height_nm=h_pp,
+        bse_n_quadrants=bse_n_quadrants,
+        bse_n_rings=bse_n_rings,
+        include_low_angle_bse=include_low_angle_bse,
+        include_acc_flood_gun=include_acc_flood_gun,
+        include_surface_electrode=include_surface_electrode,
+        etd_grid_bias_V=etd_grid_bias_V,
+        specimen_bias_V=specimen_bias_V,
+        surface_electrode_bias_V=surface_electrode_bias_V,
+    )
+    return builder.build(specimen=active_specimen)
+
+
 def build_pvc_via_pair(
     via_material: str | GeoMaterial = "Cu",
     ild_material: str | GeoMaterial = "SiO2",
@@ -1939,11 +2676,13 @@ __all__ = [
     "DefectParticle",
     "FinFET",
     "MetalLine",
+    "SEMVisionG10ChamberBuilder",
     "Trench",
     "Via",
     "VolumeRole",
     "WaferStack",
     "build_bse_comp_topo_test_wafer",
     "build_chamber_geometry",
+    "build_g10_chamber_geometry",
     "build_pvc_via_pair",
 ]

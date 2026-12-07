@@ -55,6 +55,7 @@ class BSESSDConfig:
     name: str = "BSE_SSD"
     n_quadrants: int = 4
     n_rings: int = 1
+    n_low_angle: int = 0
     dead_layer_nm: float = 30.0
     dead_layer_threshold_eV: float | None = None
     eh_pair_energy_eV: float = SI_EH_PAIR_ENERGY_EV
@@ -73,6 +74,8 @@ class BSESSDConfig:
     def __post_init__(self) -> None:
         if self.n_quadrants < 1 or self.n_rings < 1:
             raise ValueError("n_quadrants and n_rings must be >= 1")
+        if self.n_low_angle < 0:
+            raise ValueError("n_low_angle must be >= 0")
         float_fields = (
             "dead_layer_nm",
             "eh_pair_energy_eV",
@@ -122,8 +125,12 @@ class BSESSDConfig:
             raise ValueError("adc_v_max_V must exceed adc_v_min_V")
 
     @property
-    def n_segments(self) -> int:
+    def n_annular_segments(self) -> int:
         return self.n_rings * self.n_quadrants
+
+    @property
+    def n_segments(self) -> int:
+        return self.n_rings * self.n_quadrants + self.n_low_angle
 
     @property
     def effective_dead_layer_threshold_eV(self) -> float:
@@ -133,7 +140,7 @@ class BSESSDConfig:
 
 
 class SegmentedBSEDetector(DetectorBase):
-    """Segmented annular solid-state Si PIN/Schottky BSE detector."""
+    """Segmented annular + optional low-angle satellite solid-state Si PIN/Schottky BSE detector."""
 
     def __init__(self, config: BSESSDConfig | None = None, **kwargs: Any) -> None:
         if config is None and kwargs:
@@ -141,11 +148,13 @@ class SegmentedBSEDetector(DetectorBase):
             if "n_segments" in cfg_kwargs:
                 n_seg = int(cfg_kwargs.pop("n_segments"))
                 n_rings = int(cfg_kwargs.get("n_rings", 1))
-                if n_rings < 1 or n_seg < 1 or n_seg % n_rings != 0:
+                n_low = int(cfg_kwargs.get("n_low_angle", 0))
+                rem = n_seg - n_low
+                if n_rings < 1 or rem < 1 or rem % n_rings != 0:
                     raise ValueError(
-                        f"n_segments ({n_seg}) must be a positive multiple of n_rings ({n_rings})"
+                        f"n_segments - n_low_angle ({rem}) must be a positive multiple of n_rings ({n_rings})"
                     )
-                cfg_kwargs.setdefault("n_quadrants", n_seg // n_rings)
+                cfg_kwargs.setdefault("n_quadrants", rem // n_rings)
             if "E_th_eV" in cfg_kwargs:
                 cfg_kwargs.setdefault("dead_layer_threshold_eV", cfg_kwargs.pop("E_th_eV"))
             if "eh_energy_eV" in cfg_kwargs:
@@ -299,8 +308,17 @@ class SegmentedBSEDetector(DetectorBase):
             flag_underflow=(cfg.adc_v_min_V < 0.0),
         )
 
-        ring_idx = seg_id // cfg.n_quadrants
-        quad_idx = seg_id % cfg.n_quadrants
+        n_ann = cfg.n_annular_segments
+        if seg_id < n_ann:
+            ring_idx = seg_id // cfg.n_quadrants
+            quad_idx = seg_id % cfg.n_quadrants
+            seg_name = f"{self.name}_R{ring_idx}_Q{quad_idx}"
+        else:
+            low_idx = seg_id - n_ann
+            ring_idx = -1
+            quad_idx = low_idx
+            low_tag = ("FRONT", "REAR")[low_idx] if low_idx < 2 else f"S{low_idx}"
+            seg_name = f"{self.name}_LOW_{low_tag}"
 
         return DetectorDigi(
             detector_id=self.detector_id,
@@ -314,7 +332,7 @@ class SegmentedBSEDetector(DetectorBase):
             dead_time_lost_hits=dead_time_lost,
             metadata={
                 "detector_type": "BSE_SSD",
-                "name": f"{self.name}_R{ring_idx}_Q{quad_idx}",
+                "name": seg_name,
                 "ring_idx": ring_idx,
                 "quad_idx": quad_idx,
                 "dead_layer_threshold_eV": self.dead_layer_threshold_eV,
@@ -405,6 +423,7 @@ class SegmentedBSEDetector(DetectorBase):
                 "name": self.name,
                 "n_rings": self.config.n_rings,
                 "n_quadrants": self.config.n_quadrants,
+                "n_low_angle": self.config.n_low_angle,
                 "n_segments": self.n_segments,
                 "dead_layer_threshold_eV": self.dead_layer_threshold_eV,
                 "eh_pair_energy_eV": self.config.eh_pair_energy_eV,
@@ -433,17 +452,12 @@ class SegmentedBSEDetector(DetectorBase):
         self,
         segment_digis: Mapping[int, DetectorDigi],
     ) -> dict[str, np.ndarray]:
-        """Synthesize compositional (``A+B``), topographic (``A-B``), and per-ring channels.
+        """Synthesize compositional (``A+B``), topographic (``A-B``), ring, and low-angle channels.
 
-        Segment indexing follows ``ChamberBuilder``:
-        ``seg_id = ring_idx * n_quadrants + quad_idx``.
-        For a 4-quadrant detector (``Q0:[0,90)``, ``Q1:[90,180)``,
-        ``Q2:[180,270)``, ``Q3:[270,360)``):
-        - ``BSE_A_plus_B`` (and ``BSE_SUM``): sum of all segments (Z-contrast).
-        - ``BSE_A_minus_B`` (and ``BSE_TOPO_X``): ``(Q0 + Q3) - (Q1 + Q2)`` summed over rings.
-        - ``BSE_TOPO_Y``: ``(Q0 + Q1) - (Q2 + Q3)`` summed over rings.
-        - ``BSE_RING_{r}``: sum over all quadrants in ring ``r``.
-        - ``BSE_SEG_{s}``: individual segment ``s``.
+        Segment indexing follows ``ChamberBuilder`` / ``SEMVisionG10ChamberBuilder``:
+        - ``seg_id = ring_idx * n_quadrants + quad_idx`` for annular segments.
+        - ``seg_id = n_rings * n_quadrants + low_idx`` for optional grazing low-angle
+          satellite diodes (``low_idx=0`` -> Front ``+Y``, ``low_idx=1`` -> Rear ``-Y``).
         """
         if not segment_digis:
             raise ValueError("segment_digis must be non-empty")
@@ -451,6 +465,8 @@ class SegmentedBSEDetector(DetectorBase):
         shape = first.filtered_voltage_V.shape
         n_q = self.config.n_quadrants
         n_r = self.config.n_rings
+        n_low = self.config.n_low_angle
+        n_ann = n_r * n_q
 
         channels: dict[str, np.ndarray] = {}
         total_sum = np.zeros(shape, dtype=np.float64)
@@ -491,6 +507,26 @@ class SegmentedBSEDetector(DetectorBase):
             channels["BSE_A_minus_B"] = topo_x
             channels["BSE_TOPO_X"] = topo_x.copy()
             channels["BSE_TOPO_Y"] = topo_y
+
+        if n_low > 0:
+            low_sum = np.zeros(shape, dtype=np.float64)
+            for low_idx in range(n_low):
+                seg_id = n_ann + low_idx
+                if seg_id not in segment_digis:
+                    continue
+                v_low = np.asarray(segment_digis[seg_id].filtered_voltage_V, dtype=np.float64)
+                channels[f"BSE_SEG_{seg_id}"] = v_low.copy()
+                low_sum += v_low
+                if low_idx == 0:
+                    channels["BSE_LOW_FRONT"] = v_low.copy()
+                elif low_idx == 1:
+                    channels["BSE_LOW_REAR"] = v_low.copy()
+                else:
+                    channels[f"BSE_LOW_{low_idx}"] = v_low.copy()
+            channels["BSE_LOW_SUM"] = low_sum
+            channels["BSE_ALL_SUM"] = total_sum + low_sum
+            if "BSE_LOW_FRONT" in channels and "BSE_LOW_REAR" in channels:
+                channels["BSE_LOW_DIFF"] = channels["BSE_LOW_FRONT"] - channels["BSE_LOW_REAR"]
 
         return channels
 

@@ -44,7 +44,11 @@ from vsem_eb_ss.detectors.inlens import InLensConfig, InLensDetector
 from vsem_eb_ss.fields.em_fields import (
     ExtractorField,
 )
-from vsem_eb_ss.geometry.semiconductor import ChamberBuilder, VolumeRole
+from vsem_eb_ss.geometry.semiconductor import (
+    ChamberBuilder,
+    SEMVisionG10ChamberBuilder,
+    VolumeRole,
+)
 from vsem_eb_ss.geometry.shapes import BoolOp, Box, CompositeShape, Tube
 from vsem_eb_ss.geometry.sram_cases import (
     SRAMBEOLM0Specimen,
@@ -57,6 +61,11 @@ from vsem_eb_ss.materials.material import GeoMaterial, GeoMixture, MaterialCateg
 from vsem_eb_ss.pipeline.chunked import VRAMBudgetConfig, run_chunked_pipeline
 from vsem_eb_ss.pipeline.runner import PipelineConfig
 from vsem_eb_ss.viz.exporters import export_glb, export_html
+from vsem_eb_ss.viz.g10e_viewer import (
+    build_g10e_viewer_html,
+    export_g10e_project_dir,
+    serialize_g10e_case,
+)
 from vsem_eb_ss.viz.image2d import plot_sem_image, save_figure, save_tiff16
 from vsem_eb_ss.viz.scene3d import build_3d_scene
 
@@ -129,31 +138,87 @@ def build_compact_chamber(
     pole_h_nm: float = 18.0,
     inlens_r_min_frac: float = 0.02,
     inlens_r_max_frac: float = 0.98,
+    chamber_model: str | None = None,
 ) -> GeoManager:
-    """Wrap any custom specimen in a compact high-NA SEM/EBI chamber with ETD, In-Lens, and 4Q BSE-SSD."""
-    chamber = ChamberBuilder(
-        working_distance_nm=wd_nm,
-        chamber_radius_nm=chamber_r_nm,
-        wall_thickness_nm=30.0,
-        chamber_bottom_z_nm=specimen.bottom_z_nm - 60.0,
-        chamber_top_z_nm=wd_nm + pole_h_nm + 120.0,
-        stage_radius_nm=min(280.0, 0.58 * chamber_r_nm),
-        stage_thickness_nm=30.0,
-        wafer_bottom_z_nm=specimen.bottom_z_nm,
-        pole_piece_inner_radius_nm=pole_r_in_nm,
-        pole_piece_outer_radius_nm=pole_r_out_nm,
-        pole_piece_height_nm=pole_h_nm,
-        inlens_r_min_frac=inlens_r_min_frac,
-        inlens_r_max_frac=inlens_r_max_frac,
-        bse_n_quadrants=4,
-        bse_n_rings=1,
-        etd_grid_bias_V=300.0,
-    )
-    geo = chamber.build(specimen=specimen)
+    """Wrap any custom specimen in a zero-overlap SEMVision G10e or compact SEM/EBI chamber."""
+    model = (chamber_model or _OVERRIDES.chamber_model).strip().lower()
+    is_wide_ch = float(chamber_r_nm) > 900.0
+    stage_r = min(840.0, 0.56 * float(chamber_r_nm)) if float(chamber_r_nm) > 600.0 else min(280.0, 0.56 * float(chamber_r_nm))
+    if model in ("g10", "g10e"):
+        eff_h = max(34.0 if is_wide_ch else 24.0, float(pole_h_nm))
+        eff_r_out = min(float(pole_r_out_nm), (0.53 if is_wide_ch else 0.78) * float(chamber_r_nm))
+        eff_r_in = min(float(pole_r_in_nm), eff_r_out - 40.0)
+        g10 = SEMVisionG10ChamberBuilder(
+            working_distance_nm=wd_nm,
+            chamber_radius_nm=chamber_r_nm,
+            wall_thickness_nm=30.0,
+            chamber_bottom_z_nm=specimen.bottom_z_nm - 75.0,
+            chamber_top_z_nm=wd_nm + eff_h + (180.0 if is_wide_ch else 120.0),
+            stage_radius_nm=stage_r,
+            stage_thickness_nm=36.0,
+            wafer_bottom_z_nm=specimen.bottom_z_nm,
+            pole_piece_inner_radius_nm=eff_r_in,
+            pole_piece_outer_radius_nm=eff_r_out,
+            pole_piece_height_nm=eff_h,
+            inlens_r_min_frac=max(0.03 if is_wide_ch else 0.04, inlens_r_min_frac),
+            inlens_r_max_frac=min(0.92 if is_wide_ch else 0.90, inlens_r_max_frac),
+            bse_n_quadrants=4,
+            bse_n_rings=1,
+            etd_grid_bias_V=300.0,
+            etd_radius_scale=2.8 if is_wide_ch else 2.5,
+            low_angle_bse_scale=3.0 if is_wide_ch else 2.8,
+            low_angle_bse_radial_frac=0.58 if is_wide_ch else 0.54,
+        )
+        geo = g10.build(specimen=specimen)
+    else:
+        chamber = ChamberBuilder(
+            working_distance_nm=wd_nm,
+            chamber_radius_nm=chamber_r_nm,
+            wall_thickness_nm=30.0,
+            chamber_bottom_z_nm=specimen.bottom_z_nm - 60.0,
+            chamber_top_z_nm=wd_nm + pole_h_nm + 120.0,
+            stage_radius_nm=stage_r,
+            stage_thickness_nm=30.0,
+            wafer_bottom_z_nm=specimen.bottom_z_nm,
+            pole_piece_inner_radius_nm=pole_r_in_nm,
+            pole_piece_outer_radius_nm=pole_r_out_nm,
+            pole_piece_height_nm=pole_h_nm,
+            inlens_r_min_frac=inlens_r_min_frac,
+            inlens_r_max_frac=inlens_r_max_frac,
+            bse_n_quadrants=4,
+            bse_n_rings=1,
+            etd_grid_bias_V=300.0,
+        )
+        geo = chamber.build(specimen=specimen)
     overlaps = geo.check_overlaps()
     if overlaps:
         raise RuntimeError(f"Geometry overlaps detected ({len(overlaps)}): {overlaps[:3]}")
     return geo
+
+
+def make_bse_detector() -> SegmentedBSEDetector:
+    """Create 4-sector + optional G10e 2-grazing-diode BSE detector matching active chamber model."""
+    n_low = 2 if _OVERRIDES.chamber_model.strip().lower() in ("g10", "g10e") else 0
+    return SegmentedBSEDetector(
+        BSESSDConfig(
+            detector_id=2,
+            name="BSE_SSD",
+            dead_layer_nm=5.0,
+            dead_time_ns=0.0,
+            bandwidth_MHz=50.0,
+            n_low_angle=n_low,
+        )
+    )
+
+
+def _merge_extra_channels(img: SEMImage, tag: str) -> dict[str, np.ndarray]:
+    """Extract non-raw-segment channels from a secondary SEMImage mode with a descriptive suffix."""
+    extra: dict[str, np.ndarray] = {}
+    for ch_name, arr in img.channels.items():
+        if ch_name.startswith("BSE_SEG_"):
+            continue
+        extra[f"{ch_name}_{tag}"] = np.asarray(arr, dtype=np.float64)
+    return extra
 
 
 def get_ch(img: SEMImage, name: str) -> np.ndarray:
@@ -179,9 +244,11 @@ class RecipeOverrides:
     gamma: float = 1.0
     vram_limit_gb: float = 24.0
     max_pe_per_batch: int | None = None
+    chamber_model: str = "g10e"
 
 
 _OVERRIDES = RecipeOverrides()
+_G10E_CASES: list[dict[str, Any]] = []
 
 
 def norm_gray(arr: np.ndarray, p_lo: float = 1.0, p_hi: float = 99.5) -> np.ndarray:
@@ -245,12 +312,18 @@ def export_3d_artifacts(
     title: str,
     *,
     show_chamber: bool = False,
+    sem_image: SEMImage | None = None,
+    extra_channels: dict[str, np.ndarray] | None = None,
+    field_source: Any = None,
+    recipe: dict[str, Any] | None = None,
+    beam_events: Any = None,
 ) -> None:
-    """Export interactive Plotly 3D HTML with electron cascade trajectories + GLB CAD mesh."""
+    """Export interactive Plotly 3D HTML, GLB CAD mesh, and SEMVision G10e 3D Atlas payload."""
     excl = () if show_chamber else (
         VolumeRole.CHAMBER_WALL,
         VolumeRole.STAGE,
         VolumeRole.POLE_PIECE,
+        VolumeRole.APERTURE,
         VolumeRole.DETECTOR_HOUSING,
         VolumeRole.DETECTOR,
     )
@@ -264,6 +337,24 @@ def export_3d_artifacts(
     )
     export_html(fig3d, out_html)
     export_glb(geo, out_glb, resolution=24)
+
+    case_dict = serialize_g10e_case(
+        out_html.stem.replace("_scene3d", ""),
+        title.split("(")[0].strip(),
+        subtitle=title,
+        geometry=geo,
+        tracks=traj_result.tracks,
+        beam_events=beam_events,
+        vertices=traj_result.vertices,
+        detector_hits=traj_result.detector_hits,
+        sem_image=sem_image,
+        extra_channels=extra_channels,
+        field_source=field_source,
+        recipe=recipe,
+    )
+    _G10E_CASES.append(case_dict)
+    g10e_html = out_html.with_name(out_html.stem.replace("_scene3d", "_g10e_atlas") + ".html")
+    build_g10e_viewer_html(g10e_html, cases=[case_dict], default_tab="interact")
 
 
 _ACTIVE_BACKEND: str = "auto"
@@ -441,7 +532,7 @@ def run_case1_finfet(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]
     detectors = [
         InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
         EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        SegmentedBSEDetector(BSESSDConfig(detector_id=2, name="BSE_SSD", dead_layer_nm=5.0, dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_bse_detector(),
     ]
 
     nx, ny, px = (64, 48, 1.875) if high_res else (32, 22, 3.75)
@@ -547,6 +638,16 @@ def run_case1_finfet(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]
         out_dir / "01_finfet_scene3d.html",
         out_dir / "01_finfet_model.glb",
         "Case 1: Reconstructed 3-Fin HKMG FinFET + Electron Cascades (1.5 keV)",
+        sem_image=out_a.sem_image,
+        extra_channels=_merge_extra_channels(out_b.sem_image, "2keV"),
+        beam_events=out_traj.beam_events,
+        recipe={
+            "energy_label": "800 V / 2.0 kV",
+            "current_pA": round(float(cur_a * _OVERRIDES.dose_scale), 1),
+            "data_rate_MHz": round(1000.0 / float(dwell_a), 1),
+            "frames": int(_OVERRIDES.frames or 1),
+            "acc_mode": "OFF",
+        },
     )
 
     # Composite 6-panel publication dashboard
@@ -733,7 +834,7 @@ def run_case2_gaa(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
     detectors = [
         InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
         EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        SegmentedBSEDetector(BSESSDConfig(detector_id=2, name="BSE_SSD", dead_layer_nm=5.0, dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_bse_detector(),
     ]
 
     # Tight FOV framing the 64 nm fin, all 6 Si/SiGe pairs, 11.25 nm recessed cavities, and ONO hard mask
@@ -847,6 +948,16 @@ def run_case2_gaa(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
         out_dir / "02_gaa_scene3d.html",
         out_dir / "02_gaa_model.glb",
         "Case 2: Reconstructed 6-Stack Si/SiGe GAA Nanosheet + 3 keV Electron Cascades",
+        sem_image=out_1k5.sem_image,
+        extra_channels=_merge_extra_channels(out_5k.sem_image, "5kV"),
+        beam_events=out_traj.beam_events,
+        recipe={
+            "energy_label": "1.5 kV / 5.0 kV",
+            "current_pA": round(float(cur_1k5 * _OVERRIDES.dose_scale), 1),
+            "data_rate_MHz": round(1000.0 / float(dwell_ns), 1),
+            "frames": int(_OVERRIDES.frames or 1),
+            "acc_mode": "OFF",
+        },
     )
 
     # Composite 6-panel publication dashboard
@@ -1037,7 +1148,7 @@ def run_case3_feol_har(out_dir: Path, *, high_res: bool = False) -> dict[str, An
     detectors = [
         InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
         EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        SegmentedBSEDetector(BSESSDConfig(detector_id=2, name="BSE_SSD", dead_layer_nm=5.0, dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_bse_detector(),
     ]
 
     nx, ny, px = (60, 24, 3.0) if high_res else (30, 12, 6.0)
@@ -1149,6 +1260,17 @@ def run_case3_feol_har(out_dir: Path, *, high_res: bool = False) -> dict[str, An
         out_dir / "03_feol_har_scene3d.html",
         out_dir / "03_feol_har_model.glb",
         "Case 3: Reconstructed FEOL 30 nm HAR Contact Holes + 500 eV Extractor Trajectories",
+        sem_image=out_b.sem_image,
+        extra_channels=_merge_extra_channels(out_a.sem_image, "NoExt"),
+        field_source=solver,
+        beam_events=out_traj.beam_events,
+        recipe={
+            "energy_label": "500 V + Ext",
+            "current_pA": round(float(cur_b * _OVERRIDES.dose_scale), 1),
+            "data_rate_MHz": round(1000.0 / float(dwell_ns), 1),
+            "frames": int(_OVERRIDES.frames or 2),
+            "acc_mode": "FLOOD 400 eV",
+        },
     )
 
     fig = Figure(figsize=(15.5, 9.6), dpi=200)
@@ -1338,7 +1460,7 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
     detectors_ebi = [
         EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
         InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0, retarding_grid_V=0.5)),
-        SegmentedBSEDetector(BSESSDConfig(detector_id=2, name="BSE_SSD", dead_layer_nm=5.0, dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_bse_detector(),
     ]
 
     nx, ny, px = (56, 36, 2.75) if high_res else (32, 18, 4.8)
@@ -1384,7 +1506,7 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
     detectors_lvbse = [
         EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
         InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        SegmentedBSEDetector(BSESSDConfig(detector_id=2, name="BSE_SSD", dead_layer_nm=5.0, dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_bse_detector(),
     ]
     scan_b = ScanConfig(nx=nx, ny=ny, pixel_size_nm=px, dwell_time_ns=dwell_ns, beam_current_pA=cur_bse, frame_count=1)
     beam_b = BeamConfig(energy_eV=1200.0, beam_current_pA=cur_bse, probe_diameter_nm=1.2)
@@ -1469,6 +1591,17 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
         out_dir / "04_beol_scene3d.html",
         out_dir / "04_beol_model.glb",
         "Case 4: Reconstructed BEOL Cu Damascene Lines + Open-Via + Micro-Bridge + Electron Cascades",
+        sem_image=out_a.sem_image,
+        extra_channels=_merge_extra_channels(out_b.sem_image, "1p2kV"),
+        field_source=solver,
+        beam_events=out_traj.beam_events,
+        recipe={
+            "energy_label": "900 V PVC / 1.2 kV",
+            "current_pA": round(float(cur_pvc * _OVERRIDES.dose_scale), 1),
+            "data_rate_MHz": round(1000.0 / float(dwell_ns), 1),
+            "frames": int(_OVERRIDES.frames or 3),
+            "acc_mode": "FLOOD 400 eV",
+        },
     )
 
     fig = Figure(figsize=(15.5, 9.8), dpi=200)
@@ -1580,12 +1713,12 @@ def run_case5_sram_meol(out_dir: Path, *, high_res: bool = False) -> dict[str, A
     print("\n=== Running Case 5: 6T-SRAM MEOL (Post-Metal-Gate MD/CMD/VG) LV & HV See-Through ===", flush=True)
     t0 = time.perf_counter()
     spec = SRAMMEOLSpecimen()
-    geo = build_sram_chamber_geometry(spec)
+    geo = build_sram_chamber_geometry(spec, chamber_model=_OVERRIDES.chamber_model)
 
     detectors = [
         InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
         EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        SegmentedBSEDetector(BSESSDConfig(detector_id=2, name="BSE_SSD", dead_layer_nm=5.0, dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_bse_detector(),
     ]
 
     nx, ny, px = (60, 56, 3.8) if high_res else (36, 32, 6.2)
@@ -1658,6 +1791,17 @@ def run_case5_sram_meol(out_dir: Path, *, high_res: bool = False) -> dict[str, A
         out_dir / "05_sram_meol_scene3d.html",
         out_dir / "05_sram_meol_model.glb",
         "Case 5: 3D 6T-SRAM MEOL Stack (Fins + Epi + Buried RMG + SAC + MD/VG + 7.5 keV Cascades)",
+        sem_image=out_lv.sem_image,
+        extra_channels=_merge_extra_channels(out_hv.sem_image, "7p5keV"),
+        field_source=solver,
+        beam_events=out_traj.beam_events,
+        recipe={
+            "energy_label": "600 V LV / 7.5 kV HV",
+            "current_pA": round(float(cur_lv * _OVERRIDES.dose_scale), 1),
+            "data_rate_MHz": round(1000.0 / float(dwell_ns), 1),
+            "frames": int(_OVERRIDES.frames or n_fr),
+            "acc_mode": "PVC",
+        },
     )
 
     dt = time.perf_counter() - t0
@@ -1678,12 +1822,12 @@ def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any
     print("\n=== Running Case 6: 6T-SRAM BEOL M0 (6-Track Cu over Full Stack) LV & HV See-Through ===", flush=True)
     t0 = time.perf_counter()
     spec = SRAMBEOLM0Specimen()
-    geo = build_sram_chamber_geometry(spec)
+    geo = build_sram_chamber_geometry(spec, chamber_model=_OVERRIDES.chamber_model)
 
     detectors = [
         InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
         EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        SegmentedBSEDetector(BSESSDConfig(detector_id=2, name="BSE_SSD", dead_layer_nm=5.0, dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_bse_detector(),
     ]
 
     nx, ny, px = (60, 56, 3.8) if high_res else (36, 32, 6.2)
@@ -1753,6 +1897,17 @@ def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any
         out_dir / "06_sram_m0_scene3d.html",
         out_dir / "06_sram_m0_model.glb",
         "Case 6: 3D 6T-SRAM 5-Layer M0 Stack (M0 Cu + VD/VG Vias + MD + RMG + Fins + 10 keV Cascades)",
+        sem_image=out_lv.sem_image,
+        extra_channels=_merge_extra_channels(out_hv.sem_image, "10keV"),
+        field_source=solver,
+        beam_events=out_traj.beam_events,
+        recipe={
+            "energy_label": "700 V LV / 10.0 kV HV",
+            "current_pA": round(float(cur_lv * _OVERRIDES.dose_scale), 1),
+            "data_rate_MHz": round(1000.0 / float(dwell_ns), 1),
+            "frames": int(_OVERRIDES.frames or n_fr),
+            "acc_mode": "PVC",
+        },
     )
 
     dt = time.perf_counter() - t0
@@ -1769,18 +1924,25 @@ def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any
 
 
 def check_all_geometries() -> None:
-    """Fast 0-overlap verification for all 6 reconstructed 3D semiconductor models."""
+    """Fast 0-overlap verification for all 6 reconstructed 3D semiconductor models across compact & G10e chambers."""
     cases = [
-        ("Case 1 FinFET", FinFET3FinSpecimen(), 240.0, 520.0),
-        ("Case 2 GAA Nanosheet", GAANanosheetCrossSectionSpecimen(), 260.0, 560.0),
-        ("Case 3 FEOL HAR Contact", FEOLHARContactArraySpecimen(), 240.0, 520.0),
-        ("Case 4 BEOL Cu Damascene", BEOLCuDamasceneLinesSpecimen(), 240.0, 520.0),
-        ("Case 5 6T-SRAM MEOL (Post-MG)", SRAMMEOLSpecimen(), 120.0, 520.0),
-        ("Case 6 6T-SRAM BEOL M0 Stack", SRAMBEOLM0Specimen(), 120.0, 520.0),
+        ("Case 1 FinFET", FinFET3FinSpecimen(), 240.0, 520.0, False),
+        ("Case 2 GAA Nanosheet", GAANanosheetCrossSectionSpecimen(), 260.0, 560.0, False),
+        ("Case 3 FEOL HAR Contact", FEOLHARContactArraySpecimen(), 240.0, 520.0, False),
+        ("Case 4 BEOL Cu Damascene", BEOLCuDamasceneLinesSpecimen(), 240.0, 520.0, False),
+        ("Case 5 6T-SRAM MEOL (Post-MG)", SRAMMEOLSpecimen(), 120.0, 520.0, True),
+        ("Case 6 6T-SRAM BEOL M0 Stack", SRAMBEOLM0Specimen(), 120.0, 520.0, True),
     ]
-    for label, spec, wd, r_ch in cases:
-        geo = build_compact_chamber(spec, wd_nm=wd, chamber_r_nm=r_ch)
-        print(f"[GEO OK] {label}: {len(geo.get_all_nodes())} nodes, 0 overlaps")
+    for ch_model in ("compact", "g10e"):
+        for label, spec, wd, r_ch, is_sram in cases:
+            if is_sram:
+                geo = build_sram_chamber_geometry(spec, chamber_model=ch_model)
+                overlaps = geo.check_overlaps()
+                if overlaps:
+                    raise RuntimeError(f"[{ch_model}] {label} overlaps: {overlaps[:3]}")
+            else:
+                geo = build_compact_chamber(spec, wd_nm=wd, chamber_r_nm=r_ch, chamber_model=ch_model)
+            print(f"[GEO OK][{ch_model}] {label}: {len(geo.get_all_nodes())} nodes, 0 overlaps")
 
 
 def main() -> None:
@@ -1796,6 +1958,12 @@ def main() -> None:
     parser.add_argument("--out-root", type=Path, default=Path("."))
     parser.add_argument("--high-res", action="store_true", help="Higher pixel density grid")
     parser.add_argument("--backend", choices=["auto", "cpu", "cuda", "cudasim"], default="auto")
+    parser.add_argument(
+        "--chamber-model",
+        choices=["g10e", "compact"],
+        default="g10e",
+        help="3D physical SEM chamber assembly model (default: g10e = SEMVision G10e 33-node chamber)",
+    )
     parser.add_argument(
         "--beam-current-pA",
         "--current-pA",
@@ -1879,7 +2047,9 @@ def main() -> None:
         gamma=args.gamma,
         vram_limit_gb=args.vram_limit_gb,
         max_pe_per_batch=args.max_pe_per_batch,
+        chamber_model=args.chamber_model,
     )
+    _G10E_CASES.clear()
     if args.case == "check-geo":
         check_all_geometries()
         return
@@ -1898,6 +2068,14 @@ def main() -> None:
         out_dir = args.out_root / sub
         out_dir.mkdir(parents=True, exist_ok=True)
         fn(out_dir, high_res=args.high_res)
+
+    if _G10E_CASES:
+        atlas_html = args.out_root / "SEMVision_G10e_Atlas_Viewer.html"
+        build_g10e_viewer_html(atlas_html, cases=_G10E_CASES, default_tab="interact")
+        proj_dir = args.out_root / "SEM_3D_Project_G10e"
+        export_g10e_project_dir(proj_dir, cases=_G10E_CASES, default_tab="interact")
+        print(f"\n[G10e Atlas] Exported combined 3D machine + simulation viewer -> {atlas_html}")
+        print(f"[G10e Project] Exported upgraded SEM_3D_Project_G10e directory -> {proj_dir}")
 
 
 if __name__ == "__main__":
