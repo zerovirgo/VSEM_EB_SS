@@ -159,10 +159,11 @@ def _field_slice_to_payload(field_source: Any) -> dict[str, Any] | None:
 def _infer_specimen_layer_label(path: str, mat_name: str) -> str:
     leaf = path.strip("/").split("/")[-1]
     lower = leaf.lower()
+    is_flt = "floating" in lower or "openmd" in lower or "isolatedpad" in lower or "openvia" in lower
+
+    # Case 6: 5-Layer Non-Ideal 3D 6T-SRAM M0
     if lower.startswith("s5_m0"):
-        if "floating" in lower:
-            return "S5_M0_Floating_PVC"
-        return "S5_M0_Cu"
+        return "S5_M0_Floating_PVC" if is_flt else "S5_M0_Cu"
     if lower.startswith("s4_via"):
         return "S4_VD_VG_Vias"
     if lower.startswith("s3_meol"):
@@ -173,6 +174,101 @@ def _infer_specimen_layer_label(path: str, mat_name: str) -> str:
         return "S1_STI_Fins"
     if lower.startswith("s0_sub"):
         return "S0_Si_Bulk"
+
+    # Case 5: 6T-SRAM MEOL Post-MG
+    if lower.startswith(("l4_meol", "l5_meol")):
+        if is_flt:
+            return "L4_MEOL_Floating_OpenMD"
+        if "sac_cap" in lower:
+            return "L3_Si3N4_SAC_Cap"
+        return "L4_MEOL_MD_VG_W"
+    if lower.startswith("l3_sac"):
+        if "short" in lower:
+            return "L3_DOI_Buried_SAC_Short"
+        if is_flt:
+            return "L4_MEOL_Floating_OpenMD"
+        if mat_name == "Si3N4":
+            return "L3_Si3N4_SAC_Cap"
+        return "L3_MEOL_Subsurface_W"
+    if lower.startswith("l2_feol"):
+        if mat_name == "W":
+            return "L2_FEOL_RMG_W"
+        if "epi" in lower or "sige" in mat_name.lower():
+            return "L2_FEOL_SiGe_Epi"
+        if mat_name == "Si":
+            return "L1_Active_Si_Fins"
+        return "L2_FEOL_Spacers_CMG"
+    if lower.startswith("l1_sti"):
+        return "L1_Active_Si_Fins"
+    if lower.startswith("l0_sub"):
+        return "L0_Si_Bulk"
+
+    # Case 1: 11-Fin HKMG FinFET
+    if lower.startswith(("ff3_", "ff1_", "ff2_", "ff0_")):
+        if lower.startswith("ff0_"):
+            return "FF0_Si_Bulk"
+        if is_flt:
+            return "FF3_Gate_Floating_PVC"
+        if mat_name == "W":
+            return "FF3_HKMG_W_Gates"
+        if "epibridge" in lower:
+            return "FF2_DOI_EpiBridge"
+        if mat_name == "Si":
+            return "FF2_Active_Si_Fins"
+        return "FF3_Spacers_HfO2"
+
+    # Case 2: 4-Tower Si/SiGe GAA Nanosheet
+    if lower.startswith("gaa"):
+        if lower.startswith("gaa0_"):
+            return "GAA0_Si_Backing"
+        if is_flt:
+            return "GAA3_RMG_Floating_PVC"
+        if mat_name == "W":
+            return "GAA3_WrapAround_RMG_W"
+        if "sige" in mat_name.lower() or "sige" in lower:
+            return "GAA2_SiGe25_Superlattice"
+        if mat_name == "Si":
+            return "GAA1_Si_Nanosheets"
+        return "GAA4_InnerSpacers_ONO"
+
+    # Case 3: 5x5 HAR 40 nm Contact Array
+    if lower.startswith("h4_hardmask"):
+        return "H4_Si3N4_Chamfer_Rim"
+    if lower.startswith(("h3_mainshaft", "h2_bottometch")):
+        return "H3_HAR_SiO2_25Hole_Matrix"
+    if lower.startswith("h1_landing"):
+        return "H1_Floating_Blind_Pads" if is_flt else "H1_Grounded_Silicide_Pads"
+    if lower.startswith("h0_sibulk"):
+        return "H0_Si_Bulk"
+
+    # Case 4: 11-Line BEOL Cu Dual-Damascene
+    if lower.startswith(("b3_cmp", "b2_damascene")):
+        return "B2_Floating_Cu_PVC" if is_flt else "B2_Damascene_Cu_Lines"
+    if lower.startswith("b1_buried"):
+        return "B1_Buried_Cu_Vias"
+    if lower.startswith("b0_sub"):
+        return "B0_Si_Bulk"
+
+    # Case 7: Non-Ideal 3D FEOL CD-SEM Ortho Bars
+    if lower.startswith("fcd3_"):
+        return "FCD3_Floating_TiN_Bar" if is_flt else "FCD3_NonIdeal_TiN_Bars"
+    if lower.startswith("fcd2_"):
+        return "FCD2_SiO2_STI_Floor"
+    if lower.startswith("fcd1_"):
+        return "FCD1_Buried_W_Ref_Straps" if mat_name == "W" else "FCD0_Si_Bulk"
+    if lower.startswith("fcd0_"):
+        return "FCD0_Si_Bulk"
+
+    # Case 8: Non-Ideal 3D BEOL CD-SEM Damascene Trenches
+    if lower.startswith("bcd3_"):
+        return "BCD3_3D_LowK_Damascene_Trenches"
+    if lower.startswith("bcd2_"):
+        return "BCD2_Si3N4_EtchStop"
+    if lower.startswith("bcd1_"):
+        return "BCD1_Floating_Buried_M0" if is_flt else "BCD1_Buried_M0_Cu_Rails"
+    if lower.startswith("bcd0_"):
+        return "BCD0_Si_Bulk"
+
     m_sram = re.match(r"^(S\d+_[A-Za-z0-9]+)", leaf)
     if m_sram:
         return m_sram.group(1)
@@ -194,45 +290,69 @@ def _infer_specimen_layer_label(path: str, mat_name: str) -> str:
 
 
 def _resolve_specimen_3d_style(node: GeoNode, path: str, layer: str, mat_name: str) -> tuple[str, float, str]:
-    """Return (hex_color, opacity, role_tag) with distinct layer palette for multi-layer SRAM & floating PVC nodes."""
+    """Return (hex_color, opacity, role_tag) with high-contrast semantic palette across all 8 G10e cases."""
     leaf_low = path.strip("/").split("/")[-1].lower()
     mat = node.volume.medium.material
-    is_flt = bool(getattr(node.volume.medium, "is_floating_conductor", False)) or ("floating" in leaf_low)
-    is_doi = ("doi" in leaf_low) or ("bridge" in leaf_low) or ("unland" in leaf_low)
+    is_flt = (
+        bool(getattr(node.volume.medium, "is_floating_conductor", False))
+        or ("floating" in leaf_low)
+        or ("openmd" in leaf_low)
+        or ("isolatedpad" in leaf_low)
+        or ("openvia" in leaf_low)
+    )
+    is_doi = any(k in leaf_low for k in ("doi", "bridge", "unland", "short", "residue", "protrusion", "pinch"))
 
-    if layer.startswith("S5_M0"):
-        if is_flt:
-            return "#ff5d73", 0.96, "SPECIMEN"
-        if is_doi:
-            return "#ffae52", 0.96, "SPECIMEN"
-        return "#e88b4d", 0.95, "SPECIMEN"
-    if layer == "S4_VD_VG_Vias":
-        if mat_name == "W":
+    # Floating PVC conductors across ALL 8 cases -> unmistakable coral-pink
+    if is_flt:
+        return "#ff5d73", 0.96, "SPECIMEN"
+
+    # Case 8 sculpted 3D Low-k damascene trench heightfield & Case 7 STI floor
+    if layer == "BCD3_3D_LowK_Damascene_Trenches":
+        return "#5aa9d6", 0.84, "SPECIMEN"
+    if layer == "BCD2_Si3N4_EtchStop":
+        return "#38b2ac", 0.72, "SPECIMEN"
+    if layer == "FCD2_SiO2_STI_Floor":
+        return "#355070", 0.78, "SPECIMEN"
+    if layer == "FCD3_NonIdeal_TiN_Bars":
+        return "#f4b942", 0.95, "SPECIMEN"
+
+    # Case 3 perforated 25-hole HAR oxide matrix & chamfered Si3N4 top rim
+    if layer == "H3_HAR_SiO2_25Hole_Matrix":
+        return "#6baed6", 0.36, "SPECIMEN"
+    if layer == "H4_Si3N4_Chamfer_Rim":
+        return "#38bdf8", 0.80, "SPECIMEN"
+    if layer == "H1_Grounded_Silicide_Pads":
+        return "#ffd166", 0.94, "SPECIMEN"
+
+    # Copper interconnect layers (Cases 4, 6, 8)
+    if mat_name == "Cu":
+        if "via" in layer.lower() or layer.startswith("B1_"):
+            return "#ffd166", 0.95, "SPECIMEN"
+        return ("#ffae52" if is_doi else "#e88b4d"), 0.95, "SPECIMEN"
+
+    # Tungsten layers separated clearly by vertical tier: Vias/Straps (gold) vs MEOL MD (sky-blue) vs FEOL Gate/RMG (violet)
+    if mat_name == "W":
+        if any(k in layer for k in ("S4_VD_VG", "FCD1_Buried_W")):
             return ("#ff9f1c" if is_doi else "#ffd166"), 0.95, "SPECIMEN"
-    if layer == "S3_MEOL_MD":
-        if is_flt:
-            return "#ff5d73", 0.95, "SPECIMEN"
-        if mat_name == "W":
-            return "#4ea8de", 0.92, "SPECIMEN"
-        if mat_name == "Si3N4":
-            return "#52b788", 0.22, "SPECIMEN"
-    if layer == "S2_FEOL_RMG":
-        if mat_name == "W":
-            return "#a371f7", 0.92, "SPECIMEN"
-        if "sige" in mat_name.lower() or "epi" in leaf_low:
-            return "#39c5cf", 0.90, "SPECIMEN"
-        if mat_name == "Si":
-            return "#3fb950", 0.92, "SPECIMEN"
-        if mat_name in ("HfO2", "Si3N4"):
-            return "#64748b", 0.20, "SPECIMEN"
-    if layer == "S1_STI_Fins" and mat_name == "Si":
-        return "#2ea043", 0.90, "SPECIMEN"
-    if layer == "S0_Si_Bulk" and mat_name == "Si":
-        return "#2b3a4a", 0.88, "SPECIMEN"
+        if any(k in layer for k in ("S3_MEOL", "L4_MEOL", "L3_MEOL", "L3_DOI_Buried_SAC_Short")):
+            return ("#ffae52" if is_doi else "#4ea8de"), 0.94, "SPECIMEN"
+        return ("#ffae52" if is_doi else "#a371f7"), 0.93, "SPECIMEN"
+
+    # Si0.75Ge0.25 superlattice / epitaxial S/D (Cases 1, 2, 5, 6)
+    if "sige" in mat_name.lower() or "epi" in leaf_low or "sige" in layer.lower():
+        return ("#ffae52" if is_doi else "#39c5cf"), 0.92, "SPECIMEN"
+
+    # Silicon fins / nanosheets (emerald) vs bulk substrate (deep slate)
+    if mat_name == "Si":
+        if any(k in layer for k in ("Bulk", "Backing", "0_Sub")):
+            return "#2b3a4a", 0.88, "SPECIMEN"
+        return "#3fb950", 0.92, "SPECIMEN"
+
+    # Semi-transparent spacers / SAC caps / HfO2 liners so underlying gates & shorts remain visible
+    if mat_name in ("Si3N4", "HfO2"):
+        return "#52b788" if mat_name == "Si3N4" else "#94a3b8", 0.24, "SPECIMEN"
 
     color, opacity = resolve_volume_style(node)
-    if is_flt:
-        return "#ff5d73", max(float(opacity), 0.92), "SPECIMEN"
     if mat.category == MaterialCategory.INSULATOR and mat_name in ("SiO2", "PMMA"):
         opacity = min(float(opacity), 0.28)
     return color, float(opacity), "SPECIMEN"
@@ -286,7 +406,13 @@ def _serialize_specimen_meshes(
             _accum_bounds(verts)
 
             leaf_low = path.strip("/").split("/")[-1].lower()
-            if "_bg_" in leaf_low and mat.category == MaterialCategory.INSULATOR and mat.name in ("SiO2", "PMMA"):
+            is_har_perforated = leaf_low.startswith(("h2_", "h3_", "h4_"))
+            if (
+                not is_har_perforated
+                and "_bg_" in leaf_low
+                and mat.category == MaterialCategory.INSULATOR
+                and mat.name in ("SiO2", "PMMA")
+            ):
                 vmin = verts.min(axis=0)
                 vmax = verts.max(axis=0)
                 ild_bg_bmin = vmin if ild_bg_bmin is None else np.minimum(ild_bg_bmin, vmin)
@@ -854,6 +980,7 @@ def _compute_interaction_volume_profile(
     density_g_cm3: float,
     node_info: Mapping[int, tuple[str, str, VolumeRole]],
     max_cloud_pts: int = 220,
+    specimen_nodes: Sequence[GeoNode] = (),
 ) -> dict[str, Any]:
     """Compute quantitative Thermo Fisher / Kanaya–Okayama 5-zone interaction volume profile & 2D (r, z) cloud."""
     pe_energies: list[float] = []
@@ -928,11 +1055,21 @@ def _compute_interaction_volume_profile(
                 bse_turn_r.append(abs(r_sign_deep))
                 cloud_by_zone[2].append([round(r_sign_deep, 1), round(d_max, 1), 2])
         elif raw_sp == ParticleSpecies.AUGER:
-            if is_escaped_or_det and float(pts[-1, 2]) > z_surf_nm + 0.3:
-                n_auger_esc += 1
-                auger_esc_d.append(d_birth)
-                auger_esc_r.append(abs(r_sign_b))
-                cloud_by_zone[0].append([round(r_sign_b, 1), round(d_birth, 1), 0])
+            if is_escaped_or_det:
+                z_loc = (
+                    _infer_point_surface_info(float(pts[0, 0]), float(pts[0, 1]), specimen_nodes, default_z_max=z_surf_nm)[1]
+                    if (specimen_nodes and abs(r_sign_b) > 6.0)
+                    else z_surf_nm
+                )
+                d_aug_loc = max(0.0, float(z_loc - pts[0, 2]))
+                if float(pts[-1, 2]) > z_loc + 0.3 and d_aug_loc <= 6.0:
+                    n_auger_esc += 1
+                    auger_esc_d.append(d_aug_loc)
+                    auger_esc_r.append(abs(r_sign_b))
+                    cloud_by_zone[0].append([round(r_sign_b, 1), round(d_aug_loc, 1), 0])
+                else:
+                    char_ion_d.append(d_birth)
+                    char_ion_r.append(abs(r_sign_b))
             else:
                 char_ion_d.append(d_birth)
                 char_ion_r.append(abs(r_sign_b))
@@ -1447,6 +1584,7 @@ def _serialize_interaction_data(
             density_g_cm3=rho_v,
             node_info=node_info,
             max_cloud_pts=cloud_cap,
+            specimen_nodes=specimen_nodes,
         )
 
     z_s0, m_nm0, z_ef0, a_ef0, rho_v0 = pt_surf_meta.get(0, (spec_z_max, "Si", 14.0, 28.09, 2.33))
@@ -1461,6 +1599,7 @@ def _serialize_interaction_data(
         density_g_cm3=rho_v0,
         node_info=node_info,
         max_cloud_pts=260,
+        specimen_nodes=specimen_nodes,
     )
     # Use Point #0's coherent single-beam rz_cloud for the overall reference cloud so lateral r isn't smeared across multiple scan points
     if scan_points and scan_points[0].get("interaction_volume", {}).get("rz_cloud"):

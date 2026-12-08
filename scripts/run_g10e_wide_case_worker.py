@@ -777,7 +777,9 @@ def _upsample_clean_sem_view(
     neigh = np.stack([padded[dy : dy + ny_l, dx : dx + nx_l] for dy in range(3) for dx in range(3)], axis=0)
     med = np.median(neigh, axis=0)
     mad = np.median(np.abs(neigh - med), axis=0) + 1.0e-6
-    arr = np.clip(arr, med - 2.8 * 1.4826 * mad, med + 2.8 * 1.4826 * mad)
+    second_max = np.partition(neigh, -2, axis=0)[-2]
+    hi_cap = np.maximum(med + 2.8 * 1.4826 * mad, second_max * 1.15)
+    arr = np.clip(arr, med - 2.8 * 1.4826 * mad, hi_cap)
 
     # 2. Wide-support iso-guide Joint Bilateral Variance Stabilization (0% raw spike re-injection!)
     acc = np.zeros_like(arr)
@@ -1034,9 +1036,9 @@ def _build_case_config(case_key: str) -> dict[str, Any]:
             "default_cond_idx": 0,
             "conditions": [
                 {"id": "pvc_650v", "label": "650 V 低壓預充電 MEOL PVC", "energy_eV": 650.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": True, "acc_mode": "FLOOD_PRECHARGE", "mode_badge": "LV PVC Open-CT", "extractor_V_nm": -0.012, "desc": "650 V 預充電 PVC：在 3×3 6T-SRAM 陣列中精準抓出底部氧化層殘留導致浮接的 Open Floating MD Contact"},
-                {"id": "lv_800v", "label": "800 V 接地表面 CMP 形貌 SE", "energy_eV": 800.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Post-CMP SE", "extractor_V_nm": 0.0, "desc": "800 V Post-MG-CMP 表面檢視：檢驗多晶胞 W MD 本地互連、Si3N4 SAC 護蓋與 CMG 閘極切割對準"},
-                {"id": "mv_2600v", "label": "2.6 kV 中能上層接觸孔 Z 對比", "energy_eV": 2600.0, "current_pA": 2.2, "dwell_ns": 68.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Upper W/SiN Z", "extractor_V_nm": 0.0, "desc": "2.6 kV 中能背散射：高對比分離上層 W MD 接觸條與 Si3N4/SiO2 介電質，尚未深入底部閘極"},
-                {"id": "hv_7500v", "label": "7.5 kV 高能透視埋藏 Gate-MD SAC 短路", "energy_eV": 7500.0, "current_pA": 1.6, "dwell_ns": 55.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "7.5 kV See-Through", "extractor_V_nm": 0.0, "desc": "7.5 kV Elluminator 深層透視：穿過 Si3N4 SAC 蓋層照出全陣列下方埋藏 RMG W 閘極與中央 Gate-to-MD SAC 橋接短路缺陷"},
+                {"id": "lv_800v", "label": "800 V 接地表面 CMP 形貌 SE", "energy_eV": 800.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Post-CMP SE", "extractor_V_nm": -0.010, "desc": "800 V Post-MG-CMP 表面檢視：檢驗多晶胞 W MD 本地互連 2.0 nm CMP 邊緣增亮、Si3N4 SAC 護蓋與 CMG 閘極切割對準"},
+                {"id": "mv_2600v", "label": "2.6 kV 中能上層接觸孔 Z 對比", "energy_eV": 2600.0, "current_pA": 2.2, "dwell_ns": 68.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Upper W/SiN Z", "extractor_V_nm": -0.010, "desc": "2.6 kV 中能背散射：高對比分離上層 W MD 接觸條與 Si3N4/SiO2 介電質，尚未深入底部閘極"},
+                {"id": "hv_7500v", "label": "7.5 kV 高能透視埋藏 Gate-MD SAC 短路", "energy_eV": 7500.0, "current_pA": 1.6, "dwell_ns": 55.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "7.5 kV See-Through", "extractor_V_nm": -0.008, "desc": "7.5 kV Elluminator 深層多重散射透視：穿過 Si3N4 SAC 蓋層柔和顯影全陣列下方埋藏 RMG W 閘極與 Gate-to-MD SAC 橋接短路缺陷"},
             ],
             "point_energy_eV": 3800.0,
             "review_energy_eV": 5200.0,
@@ -1384,14 +1386,18 @@ def _run_multi_condition_2d_sem(
         e_eV = float(cond["energy_eV"])
         is_pvc = bool(cond["is_pvc"])
         is_sram_m0 = "06_sram" in cfg["id"]
-        use_compact_mc = ("sram" in cfg["id"] and not is_sram_m0) or ("har" in cfg["id"])
+        is_sram_meol = "05_sram" in cfg["id"]
+        use_compact_mc = "har" in cfg["id"]
         if is_sram_m0:
             # Nyquist-safe MC grid for 42 nm M0 pitch & 18.4 nm Tube vias (14.2 nm/px LV = 3.0x oversampled -> zero Moire!)
             mc_n = 38 if e_eV <= 1500.0 else (28 if e_eV >= 8500.0 else 32)
+        elif is_sram_meol:
+            # Nyquist-safe MC grid for 50 nm MEOL MD/RMG pitch (15.0 nm/px LV = 3.3x oversampled -> zero mosaic!)
+            mc_n = 36 if e_eV <= 1500.0 else (28 if e_eV >= 7000.0 else 30)
         elif "cdsem" in cfg["id"]:
             mc_n = 38 if e_eV <= 1500.0 else 30
         elif use_compact_mc:
-            mc_n = 28 if e_eV <= 1500.0 else (22 if e_eV >= 8500.0 else 25)
+            mc_n = 30 if e_eV <= 1500.0 else 26
         else:
             mc_n = 34 if e_eV <= 1500.0 else 30
         if high_res:
@@ -1849,6 +1855,11 @@ def _run_12point_dense_pt0_interaction(
 
         if need_bse_px:
             only_need_bse_low = all(counts[k]["det_bse_annular"] >= min_hits_per_det for k in need_bse_px)
+            bse_probe_sig = (
+                max(probe_sig, 34.0)
+                if (only_need_bse_low and round_idx >= 1 and need_bse_px != [(0, 0)])
+                else probe_sig
+            )
             n_bse_pe = 52 if only_need_bse_low else (28 if ("har" in cfg["id"] or "beol_cdsem" in cfg["id"] or is_sram_m0) else (20 if round_idx < 4 else 28))
             b_evs2 = _make_beam_events(
                 pt_coords,
@@ -1856,7 +1867,7 @@ def _run_12point_dense_pt0_interaction(
                 n_pe_map={k: n_bse_pe for k in need_bse_px},
                 beam_z_nm=float(cfg["beam_z_nm"]),
                 energy_eV=float(cfg["point_energy_eV"]) if need_bse_px == [(0, 0)] else use_e,
-                probe_sigma_nm=probe_sig,
+                probe_sigma_nm=bse_probe_sig,
                 rng=rng,
                 t0_ns=1050.0 + round_idx * 100.0,
             )

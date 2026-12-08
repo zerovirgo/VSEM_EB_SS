@@ -518,26 +518,33 @@
         geo.computeVertexNormals();
         geo.computeBoundingBox();
         geo.computeBoundingSphere();
-        const opacity = mSpec.opacity != null ? Number(mSpec.opacity) : 0.9;
+        const baseOp = mSpec.opacity != null ? Number(mSpec.opacity) : 0.9;
+        const isVac = mSpec.role === 'VACUUM' || /vac/i.test(mSpec.name || '');
+        const isShell = mSpec.role === 'ILD_SHELL' || baseOp <= 0.16;
+        const opacity = isVac ? Math.min(baseOp, 0.08) : (isShell ? Math.min(0.14, baseOp) : baseOp);
         const isTrans = opacity < 0.96;
         const mat = new T.MeshStandardMaterial({
           color: mSpec.color || '#7aa2c4',
-          metalness: mSpec.metalness != null ? mSpec.metalness : 0.45,
-          roughness: mSpec.roughness != null ? mSpec.roughness : 0.34,
+          metalness: mSpec.metalness != null ? mSpec.metalness : (isShell ? 0.10 : 0.45),
+          roughness: mSpec.roughness != null ? mSpec.roughness : (isShell ? 0.25 : 0.34),
           transparent: isTrans,
           opacity,
-          depthWrite: opacity > 0.38,
+          depthWrite: !isVac && !isShell && opacity > 0.36,
           side: T.DoubleSide
         });
         const mesh = new T.Mesh(geo, mat);
-        mesh.castShadow = !isTrans;
-        mesh.receiveShadow = true;
+        mesh.renderOrder = isShell ? -1 : 0;
+        mesh.castShadow = !isTrans && !isShell;
+        mesh.receiveShadow = !isShell;
         const layerKey = mSpec.layer || 'Specimen';
         mesh.userData = {
           nanoLabel: mSpec.name,
           nanoLayer: layerKey,
           nanoMaterial: mSpec.material || 'Si',
-          nanoRole: mSpec.role || 'SPECIMEN'
+          nanoRole: mSpec.role || 'SPECIMEN',
+          baseOpacity: baseOp,
+          isVac,
+          isShell
         };
         grp.add(mesh);
         if (!this.nanoMeshesByLayer.has(layerKey)) this.nanoMeshesByLayer.set(layerKey, []);
@@ -748,7 +755,7 @@
             isShell
           };
           grp.add(mesh);
-          if (!isVac && !isShell && (mSpec.faces?.length || 0) <= 1200) {
+          if (!isVac && !isShell && (mSpec.faces?.length || 0) <= 320) {
             const edges = new T.LineSegments(
               new T.EdgesGeometry(geo, 32),
               new T.LineBasicMaterial({color: 0xd0e6ee, transparent: true, opacity: 0.13})

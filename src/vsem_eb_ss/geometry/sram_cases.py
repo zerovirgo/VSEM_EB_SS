@@ -204,14 +204,14 @@ class SRAMMEOLSpecimen:
         gate_xs = sorted({cx + xg for cx in cell_cxs for xg in (-75.0, -25.0, 25.0, 75.0) if -hx - 15.0 <= cx + xg <= hx + 15.0})
         md_xs = sorted({cx + xm for cx in cell_cxs for xm in (-100.0, -50.0, 0.0, 50.0, 100.0) if -hx - 15.0 <= cx + xm <= hx + 15.0})
 
-        # Layer 0: Si Substrate [-145, -95]
-        _tile_z_layer_boxes(parent, "L0_Sub", dom, -145.0, -95.0, si_med, [])
+        # Layer 0: Si Substrate [-145, -95.04]
+        _tile_z_layer_boxes(parent, "L0_Sub", dom, -145.0, -95.04, si_med, [])
 
-        # Layer 1: SiO2 STI + Lower Si Fins [-95, -68]
+        # Layer 1: SiO2 STI + Lower Si Fins [-95, -68.04]
         f_l1: list[RectFeature] = [(-hx, hx, yf - 4.5, yf + 4.5, si_med, f"Fin_{i}") for i, (yf, _) in enumerate(fin_ys)]
-        _tile_z_layer_boxes(parent, "L1_STI", dom, -95.0, -68.0, ox_med, f_l1)
+        _tile_z_layer_contained(parent, "L1_STI", dom, -95.0, -68.04, ox_med, f_l1, layer_copy_id=100)
 
-        # Layer 2: FEOL Active Fins + S/D Epi + HKMG W Gates + Staggered CMG Cuts [-68, -24]
+        # Layer 2: FEOL Active Fins + S/D Epi + HKMG W Gates + Staggered CMG Cuts [-68, -24.04]
         f_l2: list[RectFeature] = []
         for i, (yf, mtype) in enumerate(fin_ys):
             f_l2.append((-hx, hx, yf - 4.5, yf + 4.5, si_med, f"Fin_{i}"))
@@ -248,7 +248,7 @@ class SRAMMEOLSpecimen:
             return out
 
         f_l2.extend(_md_rects(use_floating_open=False))
-        _tile_z_layer_boxes(parent, "L2_FEOL", dom, -68.0, -24.0, ox_med, f_l2)
+        _tile_z_layer_contained(parent, "L2_FEOL", dom, -68.0, -24.04, ox_med, f_l2, layer_copy_id=200)
 
         # VG Gate Contacts across tiled cells (DOI #5 unlanded excursion at central xg=+25, y=-6)
         vg_specs: list[tuple[float, float, str]] = []
@@ -264,7 +264,7 @@ class SRAMMEOLSpecimen:
                     ]
                 )
 
-        # Layer 3: Subsurface SAC Cap + Buried SAC-Chamfer MD-to-Gate W Short (z = -24..-10 nm)
+        # Layer 3: Subsurface SAC Cap + Buried SAC-Chamfer MD-to-Gate W Short (z = -24..-10.04 nm)
         f_l3: list[RectFeature] = []
         for xg in gate_xs:
             f_l3.append((xg - 12.5, xg + 12.5, -hy, hy, sin_med, "SAC_Cap"))
@@ -279,7 +279,7 @@ class SRAMMEOLSpecimen:
         f_l3.append((-58.0, -42.0, -11.0, 11.0, w_gnd, "DOI2_CMD_Bridge"))
         # DOI #4: Pinched MD at x = +50, y = [+36, +66]
         f_l3.append((40.5, 50.5, 36.0, 66.0, ox_med, "DOI4_MD_Pinch"))
-        _tile_z_layer_boxes(parent, "L3_SAC_Sub", dom, -24.0, -10.0, ox_med, f_l3)
+        _tile_z_layer_contained(parent, "L3_SAC_Sub", dom, -24.0, -10.04, ox_med, f_l3, layer_copy_id=300)
 
         # Layer 4: Top MEOL_CMP Surface (z = -10..0 nm — DOI #1 Buried SAC Short is ABSENT at surface!)
         f_l4: list[RectFeature] = []
@@ -292,6 +292,12 @@ class SRAMMEOLSpecimen:
         f_l4.append((40.5, 50.5, 36.0, 66.0, ox_med, "DOI4_MD_Pinch"))
         f_l4.append((51.5, 56.5, 40.0, 62.0, None, "DOI4_MD_SeamVoid"))
         _tile_z_layer_boxes(parent, "L4_MEOL_Top", dom, -10.0, 0.0, ox_med, f_l4)
+
+        # Layer 5: 2.0 nm Post-MG-CMP W contact crown relief [0.06, 2.06] nm for realistic SE1 edge bloom!
+        f_l5 = [ft for ft in f_l4 if ft[4] in (w_gnd, w_flt)]
+        f_l5.append((40.5, 50.5, 36.0, 66.0, None, "DOI4_MD_Pinch_Clear"))
+        f_l5.append((51.5, 56.5, 40.0, 62.0, None, "DOI4_MD_SeamVoid_Clear"))
+        _tile_z_layer_boxes(parent, "L5_MEOL_Relief", dom, 0.06, 2.06, None, f_l5)
         return manager
 
 

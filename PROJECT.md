@@ -29,16 +29,32 @@ Beam & Scan Config (0.1–10 nm/px, scan rate, PSF, ACC schedule)
 ```
 /home/antigravity/zerovirgo/VSEM_EB_SS/
 ├── .gitignore                          # Excludes .agents/, .env*, tokens, .venv/, large outputs
-├── pyproject.toml                      # Package config (uv/pip), extras: [gpu], [viz], [root], [dev]
-├── README.md                           # Overview, architecture, Open-in-Colab badges, security guide
-├── PROJECT.md                          # Living global architecture & milestone index
+├── pyproject.toml                      # Package config (uv/pip), extras: [gpu], [dev]
+├── README.md                           # Overview, architecture, 5 Open-in-Colab badges, G10e 8-case Atlas & security guide
+├── PROJECT.md                          # Living global architecture, module catalog & milestone index
+├── AGENTS.md                           # Canonical autonomous agent architecture, physics pitfalls & compute playbook
 ├── TEST_INFRA.md                       # E2E Testing Track infrastructure & coverage plan
 ├── TEST_READY.md                       # E2E Testing Track completion signal
+├── skills/                             # Modular domain skills for autonomous coding agents
+│   ├── vsem-cdsem-3d-reverse-modeling/
+│   │   └── SKILL.md                    # Non-ideal 3D FEOL/BEOL CD-SEM reverse modeling (rounding, dog-bone, SWA, ARDE, Palasantzas LER)
+│   ├── vsem-g10e-workbench-and-iv-audit/
+│   │   └── SKILL.md                    # Wide-FOV G10e multi-condition/filter SEM, 1:1 3D viewer, Point #0 5-zone IV audit & <6 MB HTML
+│   └── vsem-subagent-colab-gpu-orchestration/
+│       └── SKILL.md                    # Wave/swarm parallelization, 2-vCPU VM healthcheck stability, Colab L4 24 GB VRAM & peer review
+├── assets/
+│   └── ref_cd_sem/                     # Published CD-SEM micrographs & GDS layout crops + ATTRIBUTION.md (Cases 07 & 08)
 ├── scripts/
-│   └── check_secrets.py                # Automated credential/token/notebook hygiene scanner
+│   ├── check_secrets.py                # Automated credential/token/notebook hygiene scanner
+│   ├── run_g10e_wide_case_worker.py    # Isolated single-case wide-FOV G10e MC + multi-detector/filter JSON worker
+│   ├── merge_g10e_wide_atlas.py        # Merges 8 case JSONs into standalone <6 MB SEMVision_G10e_Atlas_Viewer.html + diagnostic PNGs
+│   ├── run_colab_gpu_g10e_cases.py     # End-to-end CPU / Google Colab CUDA (T4 / L4 24 GB / A100) 8-case runner
+│   ├── verify_g10e_workbench_quality.py# Automated 10-gate physics, speckle-free SNR, 5-zone IV & CD-SEM reference auditor
+│   └── run_literature_benchmarks.py    # Literature physics validation benchmarks (Joy, Kanaya-Okayama, Seiler)
 ├── src/
 │   └── vsem_eb_ss/
 │       ├── __init__.py
+│       ├── __main__.py
 │       ├── core/                       # M1: constants, units, CPU/GPU backend, CMSSW data schemas
 │       │   ├── __init__.py
 │       │   ├── constants.py            # Physical constants (nm, eV, ns, V, T, K unit system)
@@ -50,11 +66,13 @@ Beam & Scan Config (0.1–10 nm/px, scan rate, PSF, ACC schedule)
 │       │   ├── material.py             # GeoMaterial, GeoMixture, GeoMedium, YAML loader
 │       │   ├── library.py              # 11 semiconductor materials (Si, SiO2, Si3N4, HfO2, PMMA, Cu, W, Al, TiN, Au, C)
 │       │   └── cross_sections.py       # Mott/Rutherford elastic, FPA/Mermin inelastic, T-dependent acoustic & Fröhlich LO phonons, polaron, σ(T)/Eg(T)/Φ(T)
-│       ├── geometry/                   # M2: ROOT TGeo-inspired 3D CSG/Mesh hierarchy & BVH navigator
+│       ├── geometry/                   # M2 & M8: ROOT TGeo-inspired 3D CSG/Mesh hierarchy, non-ideal 3D SRAM/CD-SEM & BVH navigator
 │       │   ├── __init__.py
 │       │   ├── shapes.py               # Box, Tube, Cone, Sphere, ExtrudedPolygon, CompositeShape, TessellatedMesh
 │       │   ├── volume.py               # GeoVolume, GeoNode, GeoManager, Divide(), check_overlaps()
-│       │   ├── semiconductor.py        # WaferStack, Trench, Via, FinFET, MetalLine, ContactHole, DefectParticle, Chamber/PolePiece
+│       │   ├── semiconductor.py        # WaferStack, Trench, Via, FinFET, MetalLine, ContactHole, DefectParticle, ChamberBuilder, SEMVisionG10ChamberBuilder, WideFinFET11FinSpecimen, WideGAANanosheetArraySpecimen, WideFEOLHAR5x5Specimen, WideBEOL11LineSpecimen
+│       │   ├── sram_cases.py           # SRAMMEOLSpecimen (3x3 6T-SRAM MEOL) & WideSRAMM0NonIdeal3DSpecimen (non-ideal 3D 5-layer 6T-SRAM M0 stack)
+│       │   ├── cd_metrology_cases.py   # FEOLCDSEMOrthoBarSpecimen, BEOLCDSEMDamasceneTrenchSpecimen, build_nonideal_cd_bar_mesh, build_heightfield_slab_mesh
 │       │   └── navigator.py            # Flat triangle compiler + Numba BVH ray tracer & safety distance
 │       ├── fields/                     # M3: 3D EM field superposition & relativistic Boris/RK45 pusher
 │       │   ├── __init__.py
@@ -83,30 +101,42 @@ Beam & Scan Config (0.1–10 nm/px, scan rate, PSF, ACC schedule)
 │       │   ├── etd.py                  # Everhart-Thornley (grid bias, post-accel, dead layer, YAG:Ce/P47, PMT, RC-BW, Johnson/shot, dead time, ADC)
 │       │   ├── inlens.py               # In-Lens / TTL SE (immersion extraction, retarding high-pass, Wien band-pass)
 │       │   └── bse_ssd.py              # Segmented 4-quadrant/ring Si PIN/Schottky BSE (dead layer, 3.6 eV/pair, Fano 0.115, A+B/A-B)
-│       ├── pipeline/                   # M5: CMSSW 5-stage runner, image formation & ROOT/HDF5/Parquet I/O
+│       ├── pipeline/                   # M5 & M8: CMSSW 5-stage runner, 24 GB VRAM chunked accumulator, imaging & ROOT/HDF5/Parquet I/O
 │       │   ├── __init__.py
 │       │   ├── runner.py               # End-to-end & decoupled GEN/SIM/HIT/DIGI/RECO pipeline runner
+│       │   ├── chunked.py              # VRAMBudgetConfig, plan_vram_batches, run_chunked_pipeline (OOM-safe 24 GB L4/T4/A100 frame/stripe/dose splitter)
 │       │   ├── imaging.py              # Multi-channel SEM/EBI image formation, SNR/DQE, LUT, frame averaging
 │       │   └── io.py                   # uproot (.root TTree), pyarrow (.parquet), h5py (.h5) read/write
-│       ├── viz/                        # M6: Colab-native 3D Plotly, VTK/STL export & 2D Matplotlib viewers
+│       ├── viz/                        # M6 & M8: Colab-native 3D Plotly, Three.js SEMVision G10e 3D/2D Atlas, VTK/STL export & 2D Matplotlib viewers
 │       │   ├── __init__.py
 │       │   ├── scene3d.py              # Interactive Plotly 3D (geometry, color-coded trajectories w/ LOD, EM/charge slices)
 │       │   ├── exporters.py            # trimesh/VTK export (.stl, .obj, .glb, .vtp, .html)
-│       │   └── image2d.py              # Calibrated 2D multi-channel SEM/EBI viewer (scale bar, metadata, histogram, 16-bit TIFF/PNG)
+│       │   ├── image2d.py              # Calibrated 2D multi-channel SEM/EBI viewer (scale bar, metadata, histogram, 16-bit TIFF/PNG)
+│       │   ├── g10e_viewer.py          # Wide-FOV G10e multi-condition/filter serializer, depth-aware bilateral/non-local guides, 5-zone IV audit & <6 MB HTML bundler
+│       │   └── g10e_assets/            # Three.js G10e WebGL workbench (engine.js, viewer.js, chassis.js, column.js, viewer.css, index.html)
 │       └── cli.py                      # M6: CLI entry point (`vsem-sim`)
-├── notebooks/                          # M6: Google Colab GPU-ready notebooks
+├── notebooks/                          # M6 & M8: Google Colab GPU-ready notebooks
 │   ├── 01_quickstart_sem_gpu.ipynb
 │   ├── 02_charging_vc_and_acc.ipynb
 │   ├── 03_root_cmssw_detector_analysis.ipynb
-│   └── 04_3d_wafer_and_trajectories.ipynb
+│   ├── 04_3d_wafer_and_trajectories.ipynb
+│   └── 06_l4_24gb_vram_chunked_accumulation_colab.ipynb
 └── tests/
-    ├── unit/                           # Implementation Track unit tests (owned per milestone)
+    ├── unit/                           # Implementation Track unit tests (M1–M8)
     │   ├── test_m1_foundation_materials.py
     │   ├── test_m2_geometry_tgeo.py
     │   ├── test_m3_fields_charging_acc.py
     │   ├── test_m4_transport_beam.py
     │   ├── test_m5_detectors_pipeline.py
-    │   └── test_m6_viz_colab_cli.py
+    │   ├── test_m6_viz_colab_cli.py
+    │   ├── test_m7_tier2_regressions.py
+    │   ├── test_m7_tier3_regressions.py
+    │   ├── test_m7_tier4_regressions.py
+    │   ├── test_backend_aliases.py
+    │   ├── test_chunked_pipeline.py
+    │   ├── test_sram_cases.py
+    │   ├── test_cd_metrology_cases.py
+    │   └── test_g10e_chamber_and_viewer.py
     └── e2e/                            # E2E Testing Track opaque-box suite (Tiers 1–4 + Tier 5)
 ```
 
@@ -162,6 +192,21 @@ Every Survey feature from Explorer 1, Spec Miner 2, and Spec Miner 3 is assigned
 | M6 | `viz_colab_cli` | `viz/` (Plotly 3D, VTK/STL/GLB export, 2D calibrated micrographs), `cli.py`, 4 Google Colab GPU notebooks + `README.md` | M2, M3, M4, M5 | DONE (27/27 M6, 196/196 M1–M6 unit tests, Gate PASS, Auditor CLEAN, `6481125`) | 9d9a8b2ee9de3aab6a14c14e228edd94 |
 | E2E | `e2e_testing_track` | Opaque-box requirement-driven E2E test suite (`TEST_INFRA.md`, Tiers 1–4 tests, `TEST_READY.md`) | none (runs parallel) | DONE (93 tests, 30/30 features, TEST_READY.md published) | 442beb3bdaa5fdc19935d85af0b6ce71 |
 | M7 | `final_e2e_hardening` | Final Milestone: Phase 1 (pass 100% E2E Tiers 1–4) → Phase 2 (Tier 5 white-box adversarial coverage hardening) | M1–M6, E2E | DONE (Phase 1 Tiers 1–4: 93/93 E2E + Phase 2 Tier 5: 30/30 adversarial E2E + 267/267 unit = 390/390 PASS, 0 warnings, 5/5 Gate PASS, Whole-Project Forensic Auditor CLEAN) | 8a492da85e44d0d810c6279e99c1f00b |
+| M8 | `g10e_wide_atlas_and_3d_cdsem` | 8-case wide-FOV (`540×540` / `580×580 nm`) `SEMVision G10e` workbench (`01_finfet`..`08_beol_cdsem`), non-ideal 3D `SRAM M0` & reverse-modeled `FEOL`/`BEOL` CD-SEM (`sram_cases.py`, `cd_metrology_cases.py`), 24 GB VRAM chunked GPU pipeline (`chunked.py`, Notebook `06`), `<6 MB` WebGL Atlas (`g10e_viewer.py` + `g10e_assets/`), `AGENTS.md` & `skills/` | M1–M7 | DONE (10-Gate Workbench Quality Audit 8/8 PASS, `test_sram_cases.py` + `test_cd_metrology_cases.py` + `test_g10e_chamber_and_viewer.py` + `test_chunked_pipeline.py` PASS) | swarm-g10e-8case-atlas |
+
+### M8: Wide-FOV SEMVision G10e 8-Case Atlas & Non-Ideal 3D Reverse-Modeled CD-SEM / SRAM
+
+1. **8-Case Wide-FOV (`540 × 540 nm` / `580 × 580 nm`) Benchmark Suite**:
+   - Parametric wide-FOV `SEMVisionG10ChamberBuilder` (`pole_piece_inner_radius_nm >= 440 nm`, `0` volume overlaps) hosting `01_finfet` (`WideFinFET11FinSpecimen`), `02_gaa` (`WideGAANanosheetArraySpecimen`), `03_feol_har` (`WideFEOLHAR5x5Specimen`), `04_beol` (`WideBEOL11LineSpecimen`), and `05_sram_meol` (`SRAMMEOLSpecimen`).
+   - Watertight non-ideal 3D `TessellatedMesh` specimens in `sram_cases.py` and `cd_metrology_cases.py`: `06_sram_m0` (`WideSRAMM0NonIdeal3DSpecimen` 5-layer `M0 Cu -> cylindrical Tube W VD/VG -> MEOL MD -> RMG -> Fin` stack with capsule-rounded tips, `81.5°` CMP shoulders, and `3σ_LER = 1.50 nm`), `07_feol_cdsem` (`FEOLCDSEMOrthoBarSpecimen` orthogonal `TiN` bars on `SiO2` STI floor matching *Electronics* **14**(15):2973 & *Scanning* **35**(2):127–139), and `08_beol_cdsem` (`BEOLCDSEMDamasceneTrenchSpecimen` Low-k dual-damascene trenches & dog-bone T2T ends with ARDE RIE-lag `55.2 / 46.8 / 38.5 nm`, `82.2°–83.4°` SWA, and Palasantzas LER matching *Electronics* **15**(4):803).
+2. **Speckle-Free, Mosaic-Free Multi-Condition & Energy-Filtered 2D SEM Signal Formation**:
+   - Eliminates polka-dot speckles via `excess_noise_factor=1.0`, `pmt_excess_noise_factor=1.0`, `adc_v_max_V=500.0`, `thermal_noise_enabled=False`, `3×3` local MAD clamping, log-sum-exp Joint Bilateral Variance Stabilization, and `np.flipud`-aligned BLAS `sgemm` non-local homogenization (`0%` raw spike re-injection).
+   - Eliminates multi-layer periodic mosaic blocks (`馬賽克方塊化`) via Nyquist MC sampling (`mc_px <= 0.34 * pitch`) under active immersion extraction (`extractor_V_nm ≈ -0.012 V/nm`), depth-dependent Rutherford multiple-scattering lateral blur ($\sigma_{\text{lat}}$ from `0 nm` on surface to `16.5 nm` on deep RMG), pure-surface attenuation (`surf_w <= 0.06`) on `>= 3 kV` multilayer BSE, and `sigma >= 135 nm` macro flat-fielding.
+   - Decoupled Stage-4 re-digitization produces 4 In-Lens energy passbands (`Full`, `Wien E×B 0–12 eV SE1`, `Retarding >15 V`, `Low-Loss BSE >50 V`) plus `ETD` and 6-sector `BSE` `+ / −` topographic differential channels from a single saved `DetectorSimHit` list, alongside dense Scan Point `#0` (`>= 450–750` tracks) Thermo Fisher 5-zone Interaction Volume depth-order verification.
+3. **3D WebGL Atlas Rendering Fidelity, `< 6 MB` Packaging & L4 24 GB VRAM Chunked GPU Pipeline**:
+   - Synced `VSEM_NanoSpecimen_Stage` (`晶圓疊圖 / 模型結構`) and `Sample-Only 1:1 nm` (`1:1 俯視對齊 SEM` top-down camera preset) enforcing `depthWrite: !isVac && !isShell && effOp > 0.36` and a unified high-contrast semantic layer palette across all 8 cases.
+   - Collapses subdivided `_BG_` `SiO2` filler boxes into a single `opacity=0.07` outer `ILD_SHELL` without internal wireframes while exempting Case 3 (`03_feol_har`) `H2_/H3_/H4_` so all 25 perforated HAR contact hole shafts remain visible in 3D and keeping Case 8 (`08_beol_cdsem`) `BCD3` Low-k damascene trenches at `opacity=0.84` for crisp Z-buffered 3D shading.
+   - WebP (`quality=88–90`) + 0.1 nm decimated polylines + client-side `DecompressionStream('gzip')` keeps the 8-case standalone `SEMVision_G10e_Atlas_Viewer.html` strictly `< 6 MB`; `pipeline/chunked.py` (`VRAMBudgetConfig`, `run_chunked_pipeline`) and Notebook `06` provide OOM-safe 24 GB VRAM multi-batch frame/stripe/dose accumulation on Google Colab NVIDIA L4/T4/A100 GPUs.
 
 ---
 

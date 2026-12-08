@@ -53,6 +53,7 @@ from vsem_eb_ss.geometry.shapes import BoolOp, Box, CompositeShape, Tube
 from vsem_eb_ss.geometry.sram_cases import (
     SRAMBEOLM0Specimen,
     SRAMMEOLSpecimen,
+    WideSRAMM0NonIdeal3DSpecimen,
     build_sram_chamber_geometry,
 )
 from vsem_eb_ss.geometry.volume import GeoManager, GeoVolume, translation_matrix
@@ -196,6 +197,40 @@ def build_compact_chamber(
     return geo
 
 
+def make_inlens_detector(*, retarding_grid_V: float = 0.0) -> InLensDetector:
+    """Create speckle-free, unclipped In-Lens SE/LL-BSE detector (`adc_v_max_V=500 V`, `F=1.0`)."""
+    return InLensDetector(
+        InLensConfig(
+            detector_id=1,
+            name="InLens",
+            retarding_grid_V=retarding_grid_V,
+            dead_time_ns=0.0,
+            bandwidth_MHz=50.0,
+            excess_noise_factor=1.0,
+            adc_v_max_V=500.0,
+            thermal_noise_enabled=False,
+        )
+    )
+
+
+def make_etd_detector(*, grid_bias_V: float = 300.0) -> EverhartThornleyDetector:
+    """Create speckle-free, unclipped Everhart-Thornley detector (`adc_v_max_V=500 V`, `F=1.0`)."""
+    return EverhartThornleyDetector(
+        ETDConfig(
+            detector_id=0,
+            name="ETD",
+            grid_bias_V=grid_bias_V,
+            scintillator="P47",
+            dead_time_ns=0.0,
+            bandwidth_MHz=50.0,
+            excess_noise_factor=1.0,
+            pmt_excess_noise_factor=1.0,
+            adc_v_max_V=500.0,
+            thermal_noise_enabled=False,
+        )
+    )
+
+
 def make_bse_detector() -> SegmentedBSEDetector:
     """Create 4-sector + optional G10e 2-grazing-diode BSE detector matching active chamber model."""
     n_low = 2 if _OVERRIDES.chamber_model.strip().lower() in ("g10", "g10e") else 0
@@ -207,6 +242,8 @@ def make_bse_detector() -> SegmentedBSEDetector:
             dead_time_ns=0.0,
             bandwidth_MHz=50.0,
             n_low_angle=n_low,
+            adc_v_max_V=500.0,
+            thermal_noise_enabled=False,
         )
     )
 
@@ -530,8 +567,8 @@ def run_case1_finfet(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]
     geo = build_compact_chamber(spec)
 
     detectors = [
-        InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_inlens_detector(),
+        make_etd_detector(),
         make_bse_detector(),
     ]
 
@@ -832,8 +869,8 @@ def run_case2_gaa(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
     geo = build_compact_chamber(spec)
 
     detectors = [
-        InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_inlens_detector(),
+        make_etd_detector(),
         make_bse_detector(),
     ]
 
@@ -1146,8 +1183,8 @@ def run_case3_feol_har(out_dir: Path, *, high_res: bool = False) -> dict[str, An
     geo = build_compact_chamber(spec)
 
     detectors = [
-        InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_inlens_detector(),
+        make_etd_detector(),
         make_bse_detector(),
     ]
 
@@ -1458,8 +1495,8 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
     geo = build_compact_chamber(spec)
 
     detectors_ebi = [
-        EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0, retarding_grid_V=0.5)),
+        make_etd_detector(),
+        make_inlens_detector(retarding_grid_V=0.5),
         make_bse_detector(),
     ]
 
@@ -1504,8 +1541,8 @@ def run_case4_beol(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
     # Mode B: 1.2 keV LV-SEM Compositional BSE (range ~15 nm < 16 nm half-pitch -> resolves Cu lines, bridge & notch!)
     t_b = time.perf_counter()
     detectors_lvbse = [
-        EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_etd_detector(),
+        make_inlens_detector(),
         make_bse_detector(),
     ]
     scan_b = ScanConfig(nx=nx, ny=ny, pixel_size_nm=px, dwell_time_ns=dwell_ns, beam_current_pA=cur_bse, frame_count=1)
@@ -1716,8 +1753,8 @@ def run_case5_sram_meol(out_dir: Path, *, high_res: bool = False) -> dict[str, A
     geo = build_sram_chamber_geometry(spec, chamber_model=_OVERRIDES.chamber_model)
 
     detectors = [
-        InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_inlens_detector(),
+        make_etd_detector(),
         make_bse_detector(),
     ]
 
@@ -1728,15 +1765,17 @@ def run_case5_sram_meol(out_dir: Path, *, high_res: bool = False) -> dict[str, A
     n_fr = 8 if high_res else 4
 
     # Mode A: 600 eV LV Surface Inspection + Floating Open-MD PVC
+    ext_meol = ExtractorField(E_ext_V_nm=0.010, z_min_nm=-10.0, z_max_nm=250.0)
     solver = ChargingSolver(grid_shape=(20, 20, 12), domain_min_nm=(-120.0, -110.0, -75.0), domain_max_nm=(120.0, 110.0, 25.0))
     scan_lv = ScanConfig(nx=nx, ny=ny, pixel_size_nm=px, dwell_time_ns=dwell_ns, beam_current_pA=cur_lv, n_frames=n_fr)
     out_lv = run_safe_pipeline(
         PipelineConfig(
             geometry=geo,
             beam_config=BeamConfig(energy_eV=600.0, beam_current_pA=cur_lv, probe_diameter_nm=1.0),
-            beam_z_nm=95.0,
+            beam_z_nm=180.0,
             scan_config=scan_lv,
             detectors=detectors,
+            em_field=ext_meol,
             charging_solver=solver,
             backend="auto",
             seed=5101,
@@ -1749,9 +1788,10 @@ def run_case5_sram_meol(out_dir: Path, *, high_res: bool = False) -> dict[str, A
         PipelineConfig(
             geometry=geo,
             beam_config=BeamConfig(energy_eV=7500.0, beam_current_pA=cur_hv, probe_diameter_nm=0.9),
-            beam_z_nm=95.0,
+            beam_z_nm=180.0,
             scan_config=scan_hv,
             detectors=detectors,
+            em_field=ext_meol,
             backend="auto",
             seed=5102,
         )
@@ -1763,9 +1803,10 @@ def run_case5_sram_meol(out_dir: Path, *, high_res: bool = False) -> dict[str, A
         PipelineConfig(
             geometry=geo,
             beam_config=BeamConfig(energy_eV=7500.0, beam_current_pA=2.0, probe_diameter_nm=1.0),
-            beam_z_nm=95.0,
+            beam_z_nm=180.0,
             scan_config=scan_traj,
             detectors=detectors,
+            em_field=ext_meol,
             record_trajectories=True,
             backend="auto",
             seed=5103,
@@ -1818,47 +1859,50 @@ def run_case5_sram_meol(out_dir: Path, *, high_res: bool = False) -> dict[str, A
 
 
 def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any]:
-    """Case 6 (SRAM BEOL M0): 6-Track M0 over Full Via/MD/RMG/Fin Stack — LV (700 eV) & HV See-Through (10 keV)."""
-    print("\n=== Running Case 6: 6T-SRAM BEOL M0 (6-Track Cu over Full Stack) LV & HV See-Through ===", flush=True)
+    """Case 6 (SRAM BEOL M0): Non-Ideal 3D 6-Track M0 over Tube Via/MD/RMG/Fin Stack — LV (700 eV) & HV (10 keV)."""
+    print("\n=== Running Case 6: Non-Ideal 3D 6T-SRAM BEOL M0 (Capsule Tips + Tube Vias + LER) LV & HV ===", flush=True)
     t0 = time.perf_counter()
-    spec = SRAMBEOLM0Specimen()
+    spec = WideSRAMM0NonIdeal3DSpecimen()
     geo = build_sram_chamber_geometry(spec, chamber_model=_OVERRIDES.chamber_model)
+    ext_m0 = ExtractorField(E_ext_V_nm=0.012, z_min_nm=-10.0, z_max_nm=250.0)
 
     detectors = [
-        InLensDetector(InLensConfig(detector_id=1, name="InLens", dead_time_ns=0.0, bandwidth_MHz=50.0)),
-        EverhartThornleyDetector(ETDConfig(detector_id=0, name="ETD", grid_bias_V=300.0, scintillator="P47", dead_time_ns=0.0, bandwidth_MHz=50.0)),
+        make_inlens_detector(),
+        make_etd_detector(),
         make_bse_detector(),
     ]
 
-    nx, ny, px = (60, 56, 3.8) if high_res else (36, 32, 6.2)
+    nx, ny, px = (72, 72, 3.8) if high_res else (44, 44, 6.2)
     dwell_ns = 40.0
     cur_lv = 50.0 if high_res else 30.0
     cur_hv = 100.0 if high_res else 50.0
     n_fr = 8 if high_res else 4
 
-    solver = ChargingSolver(grid_shape=(20, 20, 12), domain_min_nm=(-120.0, -112.0, -55.0), domain_max_nm=(120.0, 112.0, 25.0))
-    scan_lv = ScanConfig(nx=nx, ny=ny, pixel_size_nm=px, dwell_time_ns=dwell_ns, beam_current_pA=cur_lv, n_frames=n_fr)
+    solver = ChargingSolver(grid_shape=(20, 20, 12), domain_min_nm=(-145.0, -100.0, -55.0), domain_max_nm=(145.0, 190.0, 25.0))
+    scan_lv = ScanConfig(nx=nx, ny=ny, pixel_size_nm=px, dwell_time_ns=dwell_ns, beam_current_pA=cur_lv, n_frames=n_fr, origin_nm=(-136.4, -92.4))
     out_lv = run_safe_pipeline(
         PipelineConfig(
             geometry=geo,
             beam_config=BeamConfig(energy_eV=700.0, beam_current_pA=cur_lv, probe_diameter_nm=1.0),
-            beam_z_nm=95.0,
+            beam_z_nm=180.0,
             scan_config=scan_lv,
             detectors=detectors,
+            em_field=ext_m0,
             charging_solver=solver,
             backend="auto",
             seed=6101,
         )
     )
 
-    scan_hv = ScanConfig(nx=nx, ny=ny, pixel_size_nm=px, dwell_time_ns=dwell_ns, beam_current_pA=cur_hv, n_frames=n_fr)
+    scan_hv = ScanConfig(nx=nx, ny=ny, pixel_size_nm=px, dwell_time_ns=dwell_ns, beam_current_pA=cur_hv, n_frames=n_fr, origin_nm=(-136.4, -92.4))
     out_hv = run_safe_pipeline(
         PipelineConfig(
             geometry=geo,
             beam_config=BeamConfig(energy_eV=10000.0, beam_current_pA=cur_hv, probe_diameter_nm=0.9),
-            beam_z_nm=95.0,
+            beam_z_nm=180.0,
             scan_config=scan_hv,
             detectors=detectors,
+            em_field=ext_m0,
             backend="auto",
             seed=6102,
         )
@@ -1869,9 +1913,10 @@ def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any
         PipelineConfig(
             geometry=geo,
             beam_config=BeamConfig(energy_eV=10000.0, beam_current_pA=2.0, probe_diameter_nm=1.0),
-            beam_z_nm=95.0,
+            beam_z_nm=180.0,
             scan_config=scan_traj,
             detectors=detectors,
+            em_field=ext_m0,
             record_trajectories=True,
             backend="auto",
             seed=6103,
@@ -1881,14 +1926,14 @@ def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any
     save_sem_micrograph(
         out_lv.sem_image, "InLens",
         out_dir / "06_sram_m0_lv_700eV_inlens.png",
-        "Case 6 (SRAM BEOL M0): 700 eV LV Top-Down In-Lens SE (M0 CD/T2T + Floating QB PVC)",
-        "De Bisschop, SPIE 10583 | 6-Track EUV M0 Lines, T2T Bridge, Line-Break & Floating QB Island PVC",
+        "Case 6 (SRAM BEOL M0): 700 eV LV Top-Down In-Lens SE (Non-Ideal 3D M0 CD/T2T + Floating QB PVC)",
+        "De Bisschop, SPIE 10583 | Capsule-Rounded M0 Lines, 81.5° Bevel, LER, T2T Bridge & Floating QB PVC",
     )
     save_sem_micrograph(
         out_hv.sem_image, "BSE_A_plus_B",
         out_dir / "06_sram_m0_hv_10keV_seethrough_bse.png",
-        "Case 6 (SRAM BEOL M0): 10.0 keV Deep-HV 4-Layer See-Through BSE (M0 + Via + MD + RMG)",
-        "Kang et al., SPIE 12496 (2023) | Resolves Buried VD/VG Vias, Missing Open VD & Orthogonal MD/RMG!",
+        "Case 6 (SRAM BEOL M0): 10.0 keV Deep-HV 5-Layer See-Through BSE (M0 + Tube Via + MD + RMG)",
+        "Kang et al., SPIE 12496 (2023) | Resolves Cylindrical Tube VD/VG Vias, Missing Open VD & Orthogonal MD/RMG!",
     )
     save_tiff16(out_lv.sem_image, out_dir / "06_sram_m0_lv_700eV.tif", channel="InLens")
     save_tiff16(out_hv.sem_image, out_dir / "06_sram_m0_hv_10keV.tif", channel="BSE_A_plus_B")
@@ -1896,7 +1941,7 @@ def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any
         geo, out_traj.sim_result,
         out_dir / "06_sram_m0_scene3d.html",
         out_dir / "06_sram_m0_model.glb",
-        "Case 6: 3D 6T-SRAM 5-Layer M0 Stack (M0 Cu + VD/VG Vias + MD + RMG + Fins + 10 keV Cascades)",
+        "Case 6: Non-Ideal 3D 6T-SRAM 5-Layer M0 Stack (Capsule M0 Cu + Tube Vias + MD + RMG + Fins + 10 keV Cascades)",
         sem_image=out_lv.sem_image,
         extra_channels=_merge_extra_channels(out_hv.sem_image, "10keV"),
         field_source=solver,
@@ -1912,26 +1957,27 @@ def run_case6_sram_m0(out_dir: Path, *, high_res: bool = False) -> dict[str, Any
 
     dt = time.perf_counter() - t0
     metrics = {
-        "case": "06_SRAM_BEOL_M0_Stack",
+        "case": "06_SRAM_BEOL_M0_Stack_NonIdeal_3D",
         "elapsed_s": round(dt, 2),
         "reference": "Yeap et al., IEDM 2019; Kang et al., SPIE 12496 (2023); De Bisschop, SPIE 10583",
         "snr_lv_700eV": {k: round(float(v), 2) for k, v in out_lv.sem_image.snr_by_channel.items()},
         "snr_hv_10keV": {k: round(float(v), 2) for k, v in out_hv.sem_image.snr_by_channel.items()},
     }
     (out_dir / "06_sram_m0_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    print(f"Case 6 (SRAM BEOL M0) DONE in {dt:.1f}s")
+    print(f"Case 6 (SRAM BEOL M0 Non-Ideal 3D) DONE in {dt:.1f}s")
     return metrics
 
 
 def check_all_geometries() -> None:
-    """Fast 0-overlap verification for all 6 reconstructed 3D semiconductor models across compact & G10e chambers."""
+    """Fast 0-overlap verification for all reconstructed 3D semiconductor models across compact & G10e chambers."""
     cases = [
         ("Case 1 FinFET", FinFET3FinSpecimen(), 240.0, 520.0, False),
         ("Case 2 GAA Nanosheet", GAANanosheetCrossSectionSpecimen(), 260.0, 560.0, False),
         ("Case 3 FEOL HAR Contact", FEOLHARContactArraySpecimen(), 240.0, 520.0, False),
         ("Case 4 BEOL Cu Damascene", BEOLCuDamasceneLinesSpecimen(), 240.0, 520.0, False),
         ("Case 5 6T-SRAM MEOL (Post-MG)", SRAMMEOLSpecimen(), 120.0, 520.0, True),
-        ("Case 6 6T-SRAM BEOL M0 Stack", SRAMBEOLM0Specimen(), 120.0, 520.0, True),
+        ("Case 6 6T-SRAM BEOL M0 (Legacy Box)", SRAMBEOLM0Specimen(), 120.0, 520.0, True),
+        ("Case 6 6T-SRAM BEOL M0 (Non-Ideal 3D)", WideSRAMM0NonIdeal3DSpecimen(), 120.0, 520.0, True),
     ]
     for ch_model in ("compact", "g10e"):
         for label, spec, wd, r_ch, is_sram in cases:

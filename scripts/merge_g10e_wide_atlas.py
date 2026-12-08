@@ -209,7 +209,8 @@ def _batch_nonlocal_iso_guide_homogenize(
         ref = max(1.0e-4, float(np.percentile(bg, 75.0)))
         env = np.maximum(bg, 0.28 * ref) / ref
         ff_stack[:, :, k_i] = (arr_raw / np.power(env, ff_power)).astype(np.float32)
-        conf_stack[:, :, k_i] = np.power(np.clip(bg / ref, 0.02, 1.4), 2.2).astype(np.float32)
+        hit_conf = np.where(arr_raw > 0.04 * ref, 1.0, 0.004)
+        conf_stack[:, :, k_i] = (np.power(np.clip(bg / ref, 0.02, 1.4), 2.2) * hit_conf).astype(np.float32)
 
     st = max(2, int(anchor_step))
     off = st // 2
@@ -266,12 +267,14 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
     def_idx, pvc_ids = CASE_COND_META[case_key]
     is_cdsem = "cdsem" in case_key
     is_sram_m0 = case_key == "sram_m0"
+    is_sram_meol = case_key == "sram_meol"
+    is_multilayer_bse = case_key in ("sram_m0", "sram_meol", "beol", "finfet", "gaa")
     is_nonideal_3d = is_cdsem or is_sram_m0
-    anch_step = 4 if is_sram_m0 else (3 if is_cdsem else 5)
-    nl_w = 0.968 if is_sram_m0 else (0.965 if is_cdsem else 0.985)
-    sig_g = 0.68 if is_sram_m0 else (1.05 if is_cdsem else 0.52)
-    psf_s = 0.68 if is_sram_m0 else (0.88 if is_cdsem else 0.52)
-    ff_pow = 0.42 if is_sram_m0 else 0.88
+    anch_step = 4 if (is_sram_m0 or is_sram_meol) else (3 if is_cdsem else 4)
+    nl_w = 0.968 if (is_sram_m0 or is_sram_meol) else (0.965 if is_cdsem else 0.972)
+    sig_g = 0.68 if (is_sram_m0 or is_sram_meol) else (1.05 if is_cdsem else 0.68)
+    psf_s = 0.68 if (is_sram_m0 or is_sram_meol) else (0.88 if is_cdsem else 0.66)
+    ff_pow = 0.42 if (is_sram_m0 or is_sram_meol) else 0.72
     webp_q = 90 if is_sram_m0 else 86
 
     guide_grid_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
@@ -311,14 +314,14 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
         # serialize_sem_condition encoded images with flip_y=True (row 0 = +Y = +270 nm), so flip guides to match row 0 = +Y!
         g_se = np.flipud(_build_depth_aware_guide(geo, xs_hi, ys_hi_asc, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc))
         g_se_iso = g_se.copy()
-        if is_nonideal_3d:
+        if is_nonideal_3d or is_sram_meol:
             # Azimuthal invariance on coaxial InLens SE views prevents Voronoi blocks around 360-deg curved capsule/dog-bone walls
             g_se_iso[:, :, 3:5] *= 0.20
         g_bse = _augment_directional_guide(
             np.flipud(_build_depth_aware_guide(geo, xs_hi, ys_hi_asc, energy_eV=e_eV, is_bse=True, is_pvc=False)),
             is_bse=True,
             energy_eV=e_eV,
-            is_multilayer_3d=is_sram_m0,
+            is_multilayer_3d=is_multilayer_bse,
         )
 
         clean_arrays: dict[str, np.ndarray] = {}
@@ -338,10 +341,13 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
             )
         )
 
-        if is_sram_m0 and e_eV >= 8500.0 and "InLens" in clean_arrays:
-            bse_quads = [clean_arrays[f"BSE_Sector_{q}"] for q in ("A", "B", "C", "D") if f"BSE_Sector_{q}" in clean_arrays]
-            if bse_quads:
-                bse_coax = np.mean(bse_quads, axis=0)
+        if (is_sram_m0 or is_sram_meol) and e_eV >= 7000.0 and "InLens" in clean_arrays:
+            bse_coax = clean_arrays.get("InLens_LLBSE50V") if is_sram_meol else None
+            if bse_coax is None:
+                bse_quads = [clean_arrays[f"BSE_Sector_{q}"] for q in ("A", "B", "C", "D") if f"BSE_Sector_{q}" in clean_arrays]
+                if bse_quads:
+                    bse_coax = np.mean(bse_quads, axis=0)
+            if bse_coax is not None:
                 b_n = normalize_lut(bse_coax, low_percentile=0.6, high_percentile=99.4, gamma=0.95, out_dtype=np.float32)
                 i_n = normalize_lut(clean_arrays["InLens"], low_percentile=0.6, high_percentile=99.4, gamma=1.0, out_dtype=np.float32)
                 clean_arrays["InLens"] = (0.38 * i_n + 0.62 * b_n).astype(np.float64)
@@ -392,8 +398,10 @@ def _merge_case_meshes(meshes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     for m in meshes:
         nm_low = str(m.get("name", "")).lower()
+        leaf_low = nm_low.strip("/").split("/")[-1]
         mat_nm = str(m.get("material", "Si"))
-        if not has_ild_shell and "_bg_" in nm_low and mat_nm in ("SiO2", "PMMA"):
+        is_har_perforated = leaf_low.startswith(("h2_", "h3_", "h4_"))
+        if not has_ild_shell and not is_har_perforated and "_bg_" in leaf_low and mat_nm in ("SiO2", "PMMA"):
             v_arr = np.asarray(m["vertices"], dtype=np.float64).reshape(-1, 3)
             if v_arr.size:
                 vmin, vmax = v_arr.min(axis=0), v_arr.max(axis=0)
@@ -522,12 +530,18 @@ def _save_8case_verification_sheet(cases: list[dict[str, Any]], out_png: Path) -
         c0 = conds[0]
         c1 = conds[1]
         c3 = conds[-1]
-        bse_hv = sum(_decode_b64_gray(c3["views"][f"BSE_Sector_{q}"]) for q in ("A", "B", "C", "D") if f"BSE_Sector_{q}" in c3["views"])
+        use_coax_llbse = any(tag in c["id"] for tag in ("har", "beol", "sram_meol")) and "InLens_LLBSE50V" in c3["views"]
+        if use_coax_llbse:
+            bse_hv = _decode_b64_gray(c3["views"]["InLens_LLBSE50V"])
+            hv_lbl = f"{c3['energy_label']} HV See-Through LL-BSE (>50V)"
+        else:
+            bse_hv = sum(_decode_b64_gray(c3["views"][f"BSE_Sector_{q}"]) for q in ("A", "B", "C", "D") if f"BSE_Sector_{q}" in c3["views"])
+            hv_lbl = f"{c3['energy_label']} HV See-Through BSE (A+B+C+D)"
         bse_diff = _decode_b64_gray(c3["views"]["BSE_Sector_A"]) - _decode_b64_gray(c3["views"]["BSE_Sector_C"])
         row_panels = [
             (_decode_b64_gray(c0["views"]["InLens"]), f"{c['id'][:12]} · {c0['energy_label']} {c0['mode_badge']} InLens"),
             (_decode_b64_gray(c1["views"]["ETD"]), f"{c1['energy_label']} {c1['mode_badge']} ETD"),
-            (bse_hv, f"{c3['energy_label']} HV See-Through BSE (A+B+C+D)"),
+            (bse_hv, hv_lbl),
             (bse_diff, f"{c3['energy_label']} Differential Relief (A - C)"),
         ]
         for col_i, (arr, ttl) in enumerate(row_panels):

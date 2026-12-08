@@ -30,19 +30,19 @@ Before modifying simulation pipelines, 3D specimen geometries, detector digitiza
 
 ---
 
-## 2. Resource Allocation Strategy (Local VM CPU vs. Subagents vs. Colab GPU)
+## 2. Resource Allocation Strategy (Local VM CPU vs. Subagents/`/swarm` vs. Colab GPU)
 
 | Workload Tier | Recommended Execution Strategy | Typical Runtime & Budget |
 |---|---|---|
-| **1–2 Cases or Unit/Physics Iteration** | Local `.venv/bin/python scripts/run_g10e_wide_case_worker.py --case <key> --backend auto` | `~90–165 s` per case on CPU (`4` conditions + `12`-point full cascade + dense Point `#0`). |
-| **3–8 Cases Full Atlas Rebuild** | **Parallel `self` Subagents in Waves** (`Workspace: "inherit"`, `Model: "inherit"`, 2–4 concurrent workers, each writing its own isolated `<idx>_<case>.json`), followed by single-process `scripts/merge_g10e_wide_atlas.py`. | `~2.5–3.5 min` wall-clock per wave; zero file-edit contention. |
+| **1–2 Cases or Unit/Physics Iteration** | Local `NUMBA_NUM_THREADS=1 nice -n 15 .venv/bin/python scripts/run_g10e_wide_case_worker.py --case <key> --backend auto` | `~90–165 s` per case on CPU (`4` conditions + `12`-point full cascade + dense Point `#0`); preserves 2-vCPU VM healthcheck responsiveness. |
+| **3–8 Cases Full Atlas Rebuild** | **Parallel `self` Subagents or `/swarm` Workers in Waves** (`Workspace: "inherit"`, **max 2 concurrent MC workers per wave** with `NUMBA_NUM_THREADS=1 nice -n 15`, strict disjoint file ownership where each worker writes only its own `<idx>_<case>.json`), followed by single-process `scripts/merge_g10e_wide_atlas.py`. | `~2.5–3.5 min` wall-clock per wave; zero file-edit contention and zero VM healthcheck starvation. |
 | **Ultra-High-Dose Raw Unfiltered MC (`>= 256×256`, `>= 500 PE/px`)** | **Offload to Google Colab NVIDIA L4 (24 GB VRAM) / T4 / A100** using [`scripts/run_colab_gpu_g10e_cases.py`](scripts/run_colab_gpu_g10e_cases.py) (`--backend cuda --high-res --vram-limit-gb 24`) or [`notebooks/06_l4_24gb_vram_chunked_accumulation_colab.ipynb`](notebooks/06_l4_24gb_vram_chunked_accumulation_colab.ipynb) (`run_chunked_pipeline`). | `15–40×` faster wavefront transport; `24 GB` VRAM chunking guarantees zero CUDA OOM. |
 | **Detector Filter / Bias Sweep (`Wien`, `Retarding`, `ETD Grid`)** | **Decoupled Stage-4 Re-Digitization** (`detector.digitize(saved_hits, scan)` or `vsem-sim redigitize --hits run.root`) — **never re-run Stage-2 Monte Carlo** just to sweep energy filters! | `< 0.2 s` per passband (`1000×` compute savings). |
 | **Live WebGL / Canvas UI Verification** | Start `python3 -m http.server <PORT>` (`IsDaemon=True`), invoke `browser` subagent (`Model: "flash"`, `Workspace: "inherit"`), verify `0` console errors + visual evidence, then **immediately kill the HTTP daemon** so `0` background tasks remain. | `~45 s`; prevents orphaned servers or wrong-project port collisions. |
 
 ---
 
-## 3. Top 14 Hard-Won Pitfalls & Mandatory Safeguards (`避坑注意事項`)
+## 3. Top 15 Hard-Won Pitfalls & Mandatory Safeguards (`避坑注意事項`)
 
 1. **Eliminating Polka-Dot / Salt-and-Pepper SEM Speckles (`一顆一顆亮點`)**:
    - **Root cause**: Setting PMT/scintillator `excess_noise_factor > 1.0`, letting high-dose pixels clip `adc_v_max_V` (`1.0 V` default at high gain), or blending `15–20%` raw un-pooled MC pixel counts back into variance-stabilized images creates unnatural bright single-pixel dots on low-PE-per-pixel grids.
@@ -77,9 +77,15 @@ Before modifying simulation pipelines, 3D specimen geometries, detector digitiza
 13. **Eliminating Multi-Layer Periodic Mosaic Blocks (`馬賽克方塊化`) & Nyquist Moiré Contrast Flips**:
     - Sampling dense periodic interconnects (e.g. `36–42 nm` M0 pitch) below Shannon–Nyquist (`mc_px > 0.5 * pitch`) or omitting immersion extraction field (`extractor_V_nm = 0.0` under `0.042 T` magnetic lens) causes Moiré contrast flips and dead `ETD` SE1 channels, while projecting orthogonal buried Manhattan boxes (`M0 × Via × MD × RMG`) with `0 nm` lateral scattering blur + raw `np.gradient(z_depth)` spikes carves `2×3 px` QR-code mosaic squares at `3.2–10 kV`.
     - **Mandatory fix**: Keep `mc_px <= 14.2 nm` (`<= 0.34 * pitch`, `mc_n >= 38` at LV) with active immersion extraction (`extractor_V_nm ≈ -0.012 V/nm`), embed sub-layers inside single parent ILD slabs (`_tile_z_layer_contained` + analytical `Tube` vias) to cut BVH GeoNodes ~4×, apply depth-dependent Rutherford multiple-scattering Gaussian lateral spread ($\sigma_{\text{lat}} = 0\text{ nm}$ on top surface, `~6.6 nm` at via depth, `~11.5–16.5 nm` at deep `MEOL/RMG`), never overwrite surface slope magnitude `g5` with subsurface gradients, attenuate pure-surface guide channels (`surf_w <= 0.06`) on `>= 3 kV` multilayer BSE so trench-shadowed vias (`Unlanded VD`) never form dark bullseye holes, vectorize non-local distance matrices via BLAS `sgemm` (`||x||^2 + ||y||^2 - 2 x @ y.T`), and use macro flat-fielding `sigma >= 135 nm` so periodic lines never beat against local vignette normalization.
-14. **3D Specimen-to-2D SEM 1:1 Visual Alignment & Mandatory Multimodal Self-Inspection (`view_file`)**:
+14. **3D Specimen-to-2D SEM 1:1 Visual Alignment, Sculptural `ILD_SHELL` Exemptions & Mandatory Multimodal Self-Inspection (`view_file`)**:
     - Subdivided `_tile_z_layer_boxes` `*_BG_*` `SiO2` filler tiles create thousands of internal wireframe partition walls, and `depthWrite: effOp > 0.62` at `opacityScale = 0.68` disables Z-buffering on all solid metals (`0.88 * 0.68 = 0.598 <= 0.62`), rendering deep `-170 nm` substrates over `+9 nm` top copper lines.
-    - **Mandatory fix**: Collapse `_BG_` dielectric tiles into 1 outer `ILD_SHELL` bounding box (`opacity=0.07`, no internal wireframes), set `depthWrite: !isVac && !isShell && effOp > 0.36`, assign distinct per-layer colors + `1:1 俯視對齊 SEM` (`+X` Right, `+Y` Up) camera preset, and **always inspect every generated SEM micrograph & 3D screenshot directly via `view_file` (multimodal vision)** to confirm human-recognizable structure fidelity before delivery.
+    - **Mandatory fix**:
+      - Collapse `_BG_` dielectric tiles into 1 outer `ILD_SHELL` bounding box (`opacity=0.07`, no internal wireframes), **except** in Case 3 (`03_feol_har`) where `H2_/H3_/H4_` slices **must be exempted** from `ILD_SHELL` collapse so all 25 perforated HAR hole shafts (`H3_HAR_SiO2_25Hole_Matrix`, `opacity=0.36`) and chamfered `Si3N4` rims (`H4_Si3N4_Chamfer_Rim`, `opacity=0.80`) remain visible in 3D.
+      - Keep Case 8 (`08_beol_cdsem`) `BCD3_3D_LowK_Damascene_Trenches` Low-k heightfield at `opacity=0.84` so `depthWrite` stays active (`effOp = 0.84 * 0.68 = 0.571 > 0.36`) across the sculptural 3D damascene trenches and dog-bone T2T ends.
+      - Sync `depthWrite: !isVac && !isShell && effOp > 0.36` and the high-contrast semantic per-layer color palette (`#ff5d73` floating PVC across all 8 cases, tiered `Cu` lines/vias, 3-tier `W` vias/MEOL-MD/FEOL-RMG, `#f4b942` `TiN` bars on `#355070` STI floor, `#39c5cf` `Si0.75Ge0.25`, `#3fb950` active `Si` vs `#2b3a4a` `Si` bulk) identically across **`VSEM_NanoSpecimen_Stage` (`晶圓疊圖 / 模型結構`)** and **`Sample-Only 1:1 nm`** + `1:1 俯視對齊 SEM` (`+X` Right, `+Y` Up), and **always inspect every generated SEM micrograph & 3D screenshot directly via `view_file` (multimodal vision)** before delivery.
+15. **2-vCPU Remote VM Healthcheck Stability & `/swarm` Disjoint File Ownership**:
+    - Running uncapped multi-threaded Numba MC kernels simultaneously on a 2-vCPU remote devbox pegs 100% CPU across all cores and can starve the container healthcheck/heartbeat daemon.
+    - **Mandatory fix**: Always prefix heavy Numba MC commands with `NUMBA_NUM_THREADS=1 nice -n 15`, schedule **at most 2 concurrent MC workers per wave**, and enforce strict `/swarm` / subagent **disjoint file ownership** (freeze shared `src/` & `scripts/` before launching waves; each worker writes exclusively to its assigned `<idx>_<case>.json` or explicitly owned doc/test slice).
 
 ---
 
@@ -90,7 +96,7 @@ Before committing or pushing any changes to `https://github.com/zerovirgo/VSEM_E
 1. **Automated Linting, Unit Tests, 10-Gate Workbench Audit & Secret Scan**:
    ```bash
    .venv/bin/ruff check src tests scripts
-   .venv/bin/pytest -q tests/unit/test_cd_metrology_cases.py tests/unit/test_sram_cases.py tests/unit/test_g10e_chamber_and_viewer.py tests/unit/test_m1_foundation_materials.py
+   NUMBA_NUM_THREADS=1 nice -n 15 .venv/bin/pytest -q tests/unit/test_cd_metrology_cases.py tests/unit/test_sram_cases.py tests/unit/test_g10e_chamber_and_viewer.py tests/unit/test_m1_foundation_materials.py
    .venv/bin/python scripts/verify_g10e_workbench_quality.py --html outputs/SEMVision_G10e_Atlas_Viewer.html --expected-cases 8
    .venv/bin/python scripts/check_secrets.py
    ```

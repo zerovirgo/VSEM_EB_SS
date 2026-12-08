@@ -7,16 +7,19 @@ description: Orchestrate parallel subagents, Google Colab T4/L4/A100 GPU chunked
 
 Use this skill whenever coordinating multi-case `VSEM_EB_SS` simulations across subagents, offloading high-dose GPU workloads to Google Colab (`T4 / L4 24 GB VRAM / A100`), verifying the 3D/2D WebGL workbench in a headless/remote VM browser, or preparing peer-reviewed commits to `https://github.com/zerovirgo/VSEM_EB_SS`.
 
-## 1. Parallel Subagent Wave Protocol (`invoke_subagent`)
+## 1. Parallel Subagent & `/swarm` Wave Protocol (`invoke_subagent` / `swarm`)
 
 1. **Workspace & Model Rules**:
-   - Always pass `Workspace: "inherit"` (branched/shared workspaces are unsupported in remote devboxes) and `Model: "inherit"` for `self` simulation/review workers (`Model: "flash"` for `browser` subagents).
-2. **Strict File-Ownership Isolation (Zero Shared-File Contention)**:
-   - Freeze shared Python modules (`src/vsem_eb_ss/...` and `scripts/run_g10e_wide_case_worker.py`) and verify syntax + unit tests **before** launching worker subagents.
-   - Assign **1 subagent per benchmark case** writing exclusively to its own output JSON (`01_finfet.json` .. `08_beol_cdsem.json`), explicitly instructing workers **not** to edit shared source files.
-   - Schedule CPU-heavy waves of **2 concurrent workers** on 2–4 vCPU VMs for fast `Box` specimens (`~150–250 s`), or **1 worker at a time** (or Colab GPU) for high-triangle `TessellatedMesh` CD-SEM cases (`>6,000` triangles at `46×46` MC grids) so CPU sharing never pushes a non-daemon `run_command` past the `600 s` command timeout, then run `scripts/merge_g10e_wide_atlas.py` once in the coordinator after all wave workers report back.
-3. **Reactive Wakeup (Never Poll in a Loop)**:
-   - After `invoke_subagent`, continue independent authoring/testing work or end your tool turn; the host automatically wakes you when subagents complete.
+   - Always pass `Workspace: "inherit"` (branched/shared workspaces are unsupported in remote devboxes) and `Model: "inherit"` (or omit `model` in `/swarm`) for simulation/review/docs workers (`Model: "flash"` for `browser` subagents).
+2. **Strict Disjoint File Ownership (`invoke_subagent` & `/swarm`)**:
+   - Freeze shared Python modules (`src/vsem_eb_ss/...` and `scripts/run_g10e_wide_case_worker.py`) and verify syntax + unit tests **before** launching worker waves.
+   - Assign **strictly disjoint file ownership** to every worker: 1 worker per benchmark case writing exclusively to its own output JSON (`01_finfet.json` .. `08_beol_cdsem.json`) and preview PNG, and dedicated documentation/verification workers owning disjoint file lists without touching `src/`, `scripts/`, `notebooks/`, or `tests/`.
+   - Run `scripts/merge_g10e_wide_atlas.py` in a single coordinator/merger pass only after all case wave workers complete.
+3. **2-vCPU Remote VM Healthcheck Stability Rule (`NUMBA_NUM_THREADS=1 nice -n 15`)**:
+   - On 2-vCPU remote devboxes, uncapped multi-threaded Numba `@njit` MC workers running simultaneously peg 100% of all cores and can starve the container healthcheck/heartbeat daemon.
+   - **Mandatory safeguard**: Always prefix heavy CPU Numba MC commands and pytest runs with `NUMBA_NUM_THREADS=1 nice -n 15`, schedule **at most 2 concurrent MC workers per wave** (or **1 worker at a time** / Google Colab GPU for high-triangle `>6,000`-face `TessellatedMesh` CD-SEM cases at fine MC grids) so CPU sharing never starves VM healthchecks or exceeds the `600 s` command timeout.
+4. **Reactive Wakeup (Never Poll in a Loop)**:
+   - After `invoke_subagent` (or `post_message` + `swarm_wait` inside an active `/swarm`), continue independent authoring/testing work or end your tool turn; waiting costs zero tokens and the host automatically wakes you when workers report back.
 
 ---
 
