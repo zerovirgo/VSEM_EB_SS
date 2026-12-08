@@ -701,7 +701,7 @@
         const [envXY, envZMin, envZMax] = inter.envelope_nm || [spanNM * 0.85, specZMin - 25, specZMax + Math.max(spanNM * 0.45, 75)];
         this._sampleMeta = {specZMin, specZMax, envXY, envZMin, envZMax, spanNM};
         const mapPt = (x, y, z) => [x, z, -y];
-        const opacityScale = state?.opacityScale != null ? Number(state.opacityScale) : (this.sampleOpacityScale || 0.68);
+        const opacityScale = state?.opacityScale != null ? Number(state.opacityScale) : (this.sampleOpacityScale || 0.78);
         this.sampleOpacityScale = opacityScale;
 
         for (const mSpec of (caseData.meshes || [])) {
@@ -719,14 +719,19 @@
 
           const baseOp = mSpec.opacity != null ? Number(mSpec.opacity) : 0.88;
           const isVac = mSpec.role === 'VACUUM' || /vac/i.test(mSpec.name || '');
-          const effOp = isVac ? Math.min(baseOp, 0.08) : Math.max(0.08, Math.min(0.95, baseOp * opacityScale));
+          const isShell = mSpec.role === 'ILD_SHELL' || baseOp <= 0.16;
+          const effOp = isVac
+            ? Math.min(baseOp, 0.08)
+            : (isShell
+                ? Math.min(0.14, Math.max(0.03, baseOp * opacityScale))
+                : Math.max(0.10, Math.min(0.97, baseOp * opacityScale)));
           const mat = new T.MeshStandardMaterial({
             color: mSpec.color || '#7aa2c4',
-            metalness: mSpec.metalness != null ? mSpec.metalness : 0.42,
-            roughness: mSpec.roughness != null ? mSpec.roughness : 0.36,
-            transparent: true,
+            metalness: mSpec.metalness != null ? mSpec.metalness : (isShell ? 0.10 : 0.46),
+            roughness: mSpec.roughness != null ? mSpec.roughness : (isShell ? 0.25 : 0.34),
+            transparent: effOp < 0.96,
             opacity: effOp,
-            depthWrite: !isVac && effOp > 0.62,
+            depthWrite: !isVac && !isShell && effOp > 0.36,
             side: T.DoubleSide
           });
           const mesh = new T.Mesh(geo, mat);
@@ -739,13 +744,14 @@
             nanoMaterial: mSpec.material || 'Si',
             nanoRole: mSpec.role || 'SPECIMEN',
             baseOpacity: baseOp,
-            isVac
+            isVac,
+            isShell
           };
           grp.add(mesh);
-          if (!isVac) {
+          if (!isVac && !isShell && (mSpec.faces?.length || 0) <= 1200) {
             const edges = new T.LineSegments(
-              new T.EdgesGeometry(geo, 30),
-              new T.LineBasicMaterial({color: 0xd0e6ee, transparent: true, opacity: 0.18})
+              new T.EdgesGeometry(geo, 32),
+              new T.LineBasicMaterial({color: 0xd0e6ee, transparent: true, opacity: 0.13})
             );
             edges.raycast = () => {};
             mesh.add(edges);
@@ -936,15 +942,21 @@
       this.requestRender(true);
     }
     setSampleOpacity(scale) {
-      const s = Math.max(0.12, Math.min(1.0, Number(scale) || 0.68));
+      const s = Math.max(0.12, Math.min(1.0, Number(scale) || 0.78));
       this.sampleOpacityScale = s;
       for (const meshes of this.sampleMeshesByLayer.values()) {
         for (const m of meshes) {
           const baseOp = m.userData?.baseOpacity ?? 0.88;
           const isVac = Boolean(m.userData?.isVac);
-          const effOp = isVac ? Math.min(baseOp, 0.08) : Math.max(0.08, Math.min(0.95, baseOp * s));
+          const isShell = Boolean(m.userData?.isShell) || baseOp <= 0.16;
+          const effOp = isVac
+            ? Math.min(baseOp, 0.08)
+            : (isShell
+                ? Math.min(0.14, Math.max(0.03, baseOp * s))
+                : Math.max(0.10, Math.min(0.97, baseOp * s)));
           m.material.opacity = effOp;
-          m.material.depthWrite = !isVac && effOp > 0.62;
+          m.material.transparent = effOp < 0.96;
+          m.material.depthWrite = !isVac && !isShell && effOp > 0.36;
           m.material.needsUpdate = true;
         }
       }
@@ -1222,12 +1234,34 @@
       this.controls.update();
       this.requestRender(true);
     }
+    focusSampleTopDownSEM(fovNM = 540) {
+      if (!this.sampleGroup) return;
+      this.sampleGroup.visible = true;
+      this.sampleGroup.updateMatrixWorld(true);
+      this.camera.updateMatrixWorld(true);
+      const meta = this._sampleMeta || {specZMin: -50, specZMax: 40, spanNM: 540};
+      const center = new T.Vector3(0, 0.5 * (meta.specZMin + meta.specZMax), 0);
+      const topDir = new T.Vector3(0, 1, 0.00002).normalize();
+      this.controls.target.copy(center);
+      this.camera.position.copy(center).addScaledVector(topDir, 7500);
+      this.camera.lookAt(center);
+      const span = Math.max(40, Number(fovNM) || meta.spanNM || 540);
+      const fit = Math.min((this.camera.right - this.camera.left) / span, (this.camera.top - this.camera.bottom) / span);
+      this.camera.zoom = T.MathUtils.clamp(fit / 1.08, this.controls.minZoom, this.controls.maxZoom);
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+      this.requestRender(true);
+    }
     zoom(factor) {
       this.camera.zoom = T.MathUtils.clamp(this.camera.zoom * factor, this.controls.minZoom, this.controls.maxZoom);
       this.camera.updateProjectionMatrix();
       this.requestRender();
     }
     setView(name) {
+      if (name === 'sem_top') {
+        this.focusSampleTopDownSEM(this.sampleSpanNM || 540);
+        return;
+      }
       if (name === 'sample') {
         this.focusSample();
         return;

@@ -12,6 +12,7 @@ from vsem_eb_ss.geometry import (
     Navigator,
     SRAMBEOLM0Specimen,
     SRAMMEOLSpecimen,
+    WideSRAMM0NonIdeal3DSpecimen,
     build_sram_chamber_geometry,
 )
 from vsem_eb_ss.pipeline.chunked import VRAMBudgetConfig, run_chunked_pipeline
@@ -89,3 +90,40 @@ def test_sram_m0_chunked_lv_and_hv_smoke() -> None:
     )
     assert res_lv.sem_image.channels["InLens"].shape == (6, 6)
     assert res_lv.batch_plan.total_subbatches >= 2
+
+
+def test_wide_sram_m0_nonideal_3d_zero_overlaps_and_5layer_stack() -> None:
+    geo = build_sram_chamber_geometry(WideSRAMM0NonIdeal3DSpecimen(), chamber_model="g10e", verify_overlaps=True)
+
+    nav = Navigator(geo)
+    pts = np.array(
+        [
+            [0.0, 0.0, 0.0],        # 1) Layer 5B Non-ideal 3D lofted M0_VSS_C Cu crown
+            [0.0, 0.0, -12.0],      # 2) Layer 5A Damascene M0_VSS_C Cu trench body
+            [4.5, -2.8, -34.0],     # 3) Layer 4 Cylindrical Tube VD Via W (+4.5, -2.8 nm shift)
+            [0.0, 0.0, -56.0],      # 4) Layer 3 Buried MEOL MD_VSS_Center W
+            [-31.5, 0.0, -85.0],    # 5) Layer 2 Buried FEOL RMG Gate W
+            [0.0, -94.0, -118.0],   # 6) Layer 1 Horizontal Active Si Fin (cy=-126 + yf=+32 -> y=-94)
+            [63.0, 168.0, 0.0],     # 7) DOI #4 Open-Via Floating M0_QB 3D Cu crown
+            [67.5, 165.2, -34.0],   # 8) DOI #4 Missing/Open VD Via under NE M0_QB (SiO2)
+            [99.0, 165.2, -34.0],   # 9) DOI #4 Missing/Open VG Via under NE M0_QB (SiO2)
+            [225.0, 165.2, -34.0],  # 10) Grounded VG Via under neighbor M0_QB_N_3 (W)
+            [58.0, 42.0, 0.0],      # 11) DOI #3 Rounded EUV BL Line-Break gap (vacuum above ILD)
+        ],
+        dtype=np.float64,
+    )
+    _, med_ids = nav.locate_points_batch(pts)
+    mmap = nav.compiled.medium_map
+    assert mmap[int(med_ids[0])].material.name == "Cu"
+    assert mmap[int(med_ids[1])].material.name == "Cu"
+    assert mmap[int(med_ids[2])].material.name == "W"
+    assert mmap[int(med_ids[3])].material.name == "W"
+    assert mmap[int(med_ids[4])].material.name == "W"
+    assert mmap[int(med_ids[5])].material.name == "Si"
+    assert mmap[int(med_ids[6])].material.name == "Cu"
+    assert mmap[int(med_ids[6])].is_floating_conductor is True
+    assert mmap[int(med_ids[7])].material.name == "SiO2"
+    assert mmap[int(med_ids[8])].material.name == "SiO2"
+    assert mmap[int(med_ids[9])].material.name == "W"
+    assert mmap[int(med_ids[10])].material.category.name == "VACUUM"
+

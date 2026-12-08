@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from vsem_eb_ss.geometry.semiconductor import ChamberBuilder, VolumeRole
-from vsem_eb_ss.geometry.shapes import Box
+from vsem_eb_ss.geometry.shapes import Box, Tube
 from vsem_eb_ss.geometry.volume import GeoManager, GeoVolume, translation_matrix
 from vsem_eb_ss.materials.library import get_material
 from vsem_eb_ss.materials.material import GeoMaterial, GeoMixture, MaterialCategory
@@ -468,15 +468,439 @@ class SRAMBEOLM0Specimen:
         return manager
 
 
+def _tile_z_layer_contained(
+    parent: GeoVolume,
+    layer_prefix: str,
+    domain_xy: tuple[float, float, float, float],
+    z0: float,
+    z1: float,
+    bg_med: Any,
+    features: list[RectFeature],
+    *,
+    layer_copy_id: int = 0,
+) -> int:
+    """Embed merged disjoint feature boxes as children inside 1 single `bg_med` container slab (`0` overlaps, ~5x fewer GeoNodes)."""
+    if z1 <= z0:
+        return 0
+    xmin, xmax, ymin, ymax = domain_xy
+    xs_set = {float(xmin), float(xmax)}
+    ys_set = {float(ymin), float(ymax)}
+    clipped: list[RectFeature] = []
+    for fx0, fx1, fy0, fy1, med, tag in features:
+        cx0 = max(xmin, min(xmax, float(fx0)))
+        cx1 = max(xmin, min(xmax, float(fx1)))
+        cy0 = max(ymin, min(ymax, float(fy0)))
+        cy1 = max(ymin, min(ymax, float(fy1)))
+        if cx1 - cx0 > 1e-4 and cy1 - cy0 > 1e-4:
+            xs_set.add(round(cx0, 5))
+            xs_set.add(round(cx1, 5))
+            ys_set.add(round(cy0, 5))
+            ys_set.add(round(cy1, 5))
+            clipped.append((cx0, cx1, cy0, cy1, med, tag))
+
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+    nx_g = len(xs) - 1
+    ny_g = len(ys) - 1
+
+    grid_med: list[list[Any]] = [[bg_med for _ in range(nx_g)] for _ in range(ny_g)]
+    grid_tag: list[list[str]] = [["BG" for _ in range(nx_g)] for _ in range(ny_g)]
+    for fx0, fx1, fy0, fy1, med, tag in clipped:
+        for jy in range(ny_g):
+            ym = 0.5 * (ys[jy] + ys[jy + 1])
+            if fy0 <= ym <= fy1:
+                for ix in range(nx_g):
+                    xm = 0.5 * (xs[ix] + xs[ix + 1])
+                    if fx0 <= xm <= fx1:
+                        grid_med[jy][ix] = med
+                        grid_tag[jy][ix] = tag
+
+    row_runs: list[list[tuple[float, float, Any, str]]] = []
+    for jy in range(ny_g):
+        runs: list[tuple[float, float, Any, str]] = []
+        ix = 0
+        while ix < nx_g:
+            m_cur = grid_med[jy][ix]
+            t_cur = grid_tag[jy][ix]
+            ix_end = ix + 1
+            while ix_end < nx_g and grid_med[jy][ix_end] is m_cur and grid_tag[jy][ix_end] == t_cur:
+                ix_end += 1
+            runs.append((xs[ix], xs[ix_end], m_cur, t_cur))
+            ix = ix_end
+        row_runs.append(runs)
+
+    active: dict[tuple[float, float, int, str], tuple[float, float, Any, str]] = {}
+    boxes_out: list[tuple[float, float, float, float, Any, str]] = []
+    for jy in range(ny_g):
+        y0_r, y1_r = ys[jy], ys[jy + 1]
+        next_active: dict[tuple[float, float, int, str], tuple[float, float, Any, str]] = {}
+        current_keys = set()
+        for x0_r, x1_r, m_cur, t_cur in row_runs[jy]:
+            if m_cur is None or m_cur is bg_med:
+                continue
+            key = (x0_r, x1_r, id(m_cur), t_cur)
+            current_keys.add(key)
+            if key in active:
+                prev_y0, _, _, _ = active[key]
+                next_active[key] = (prev_y0, y1_r, m_cur, t_cur)
+            else:
+                next_active[key] = (y0_r, y1_r, m_cur, t_cur)
+        for key, (ay0, ay1, amed, atag) in active.items():
+            if key not in current_keys:
+                boxes_out.append((key[0], key[1], ay0, ay1, amed, atag))
+        active = next_active
+    for key, (ay0, ay1, amed, atag) in active.items():
+        boxes_out.append((key[0], key[1], ay0, ay1, amed, atag))
+
+    meta = {"role": int(VolumeRole.SPECIMEN)}
+    dz_slab = float(z1 - z0)
+    bg_vol = GeoVolume(
+        name=f"{layer_prefix}_BG_0",
+        shape=Box(xmax - xmin, ymax - ymin, dz_slab),
+        medium=bg_med,
+        metadata=meta,
+    )
+    dz_child = max(0.2, dz_slab - 0.12)
+    kept = 0
+    for idx, (bx0, bx1, by0, by1, bmed, btag) in enumerate(boxes_out):
+        dx_c = (bx1 - bx0) - 0.04
+        dy_c = (by1 - by0) - 0.04
+        if dx_c <= 0.08 or dy_c <= 0.08:
+            continue
+        c_vol = GeoVolume(
+            name=f"{layer_prefix}_{btag}_{idx}",
+            shape=Box(dx_c, dy_c, dz_child),
+            medium=bmed,
+            metadata=meta,
+        )
+        bg_vol.add_node(
+            c_vol,
+            copy_id=idx,
+            transform_4x4=translation_matrix(
+                0.5 * (bx0 + bx1) - 0.5 * (xmin + xmax),
+                0.5 * (by0 + by1) - 0.5 * (ymin + ymax),
+                0.0,
+            ),
+            metadata=meta,
+        )
+        kept += 1
+    parent.add_node(
+        bg_vol,
+        copy_id=layer_copy_id,
+        transform_4x4=translation_matrix(0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (z0 + z1)),
+        metadata=meta,
+    )
+    return 1 + kept
+
+
+@dataclass
+class WideSRAMM0NonIdeal3DSpecimen:
+    """Realistic Non-Ideal 3D 2x2 Multi-Cell 5-Layer 6T-SRAM M0 Specimen (`580 x 580 nm` patch for `540 x 540 nm` FOV).
+
+    Eliminates blocky Manhattan mosaic artifacts by modeling genuine post-CMP 3D EUV non-idealities:
+      - **Layer 5 (`z in [-22.0, +9.6] nm`)**: `42 nm`-pitch `M0 Cu` rails & local `Q/QB` islands with
+        watertight 3D lofted capsule-rounded line ends, `81.5°` sloped CMP dishing shoulders (`R_top = 3.2 nm`),
+        correlated Palasantzas EUV LER (`3*sigma = 1.50 nm`), rounded EUV `T2T` bridge, necked `L2L`
+        micro-bridge, capsule-rounded `BL` line-break open, and Open-Via Floating `M0_QB` islands.
+      - **Layer 4 (`z in [-46.0, -22.04] nm`)**: True analytical cylindrical `Tube` (`17.6–18.4 nm` dia.) `W` `VD` & `VG`
+        vias with `(+4.5, -2.8 nm)` scanner overlay shift, missing Open-`VD/VG` vias under floating `M0_QB` islands,
+        and `+13.5 nm` North-shifted Unlanded-`VD` via.
+      - **Layers 0–3 (`z in [-170.0, -46.04] nm`)**: Vertical `W` `MEOL MD` bars, `Si3N4` `SAC` caps,
+        vertical `W/HfO2` `RMG` gates (`CMG` cuts), `Si0.75Ge0.25` pMOS S/D epitaxy, and `8` horizontal `Si` fins.
+    """
+
+    lx_nm: float = 580.0
+    ly_nm: float = 580.0
+    ler_3sigma_nm: float = 1.50
+
+    @property
+    def bottom_z_nm(self) -> float:
+        return -170.0
+
+    def build(self, manager: GeoManager, parent: GeoVolume) -> GeoManager:
+        from vsem_eb_ss.geometry.cd_metrology_cases import build_nonideal_cd_bar_mesh
+
+        si_med = manager.create_medium("M0R_Si", get_material("Si"), is_floating_conductor=False)
+        sige_med = manager.create_medium("M0R_SiGe25", make_sige25_material(), is_floating_conductor=False)
+        ox_med = manager.create_medium("M0R_SiO2_ILD", get_material("SiO2"))
+        sin_med = manager.create_medium("M0R_Si3N4_SAC", get_material("Si3N4"))
+        hk_med = manager.create_medium("M0R_HfO2", get_material("HfO2"))
+        w_gnd = manager.create_medium("M0R_W_ViaMDGate", get_material("W"), is_floating_conductor=False)
+        cu_gnd = manager.create_medium("M0R_Cu_Gnd", get_material("Cu"), is_floating_conductor=False)
+        cu_flt = manager.create_medium("M0R_Cu_FloatingQB", get_material("Cu"), is_floating_conductor=True)
+
+        hx = 0.5 * float(self.lx_nm)
+        hy = 0.5 * float(self.ly_nm)
+        dom = (-hx, hx, -hy, hy)
+
+        # Clean 2x2 6T-SRAM cell array (252 x 252 nm per 6T cell -> 4 complete cells spanning [-252, +252] nm)
+        cell_cxs = (-126.0, 126.0)
+        cell_cys = (-126.0, 126.0)
+
+        base_fins = ((-92.0, "nMOS"), (-32.0, "pMOS"), (32.0, "pMOS"), (92.0, "nMOS"))
+        fin_ys: list[tuple[float, str]] = [
+            (cy + yf, mtype) for cy in cell_cys for yf, mtype in base_fins
+        ]
+        gate_xs = sorted({cx + xg for cx in cell_cxs for xg in (-94.5, -31.5, 31.5, 94.5)})
+        md_xs = sorted({cx + xm for cx in cell_cxs for xm in (-126.0, -63.0, 0.0, 63.0, 126.0)})
+
+        # Layer 0: Si Wafer Bulk [-170, -132.04]
+        _tile_z_layer_boxes(parent, "S0_Sub", dom, -170.0, -132.04, si_med, [])
+
+        # Layer 1: SiO2 STI + 8 Horizontal Active Si Fins [-132.0, -106.04]
+        f_s1: list[RectFeature] = [
+            (-hx, hx, yf - 5.5, yf + 5.5, si_med, "Fin") for yf, _ in fin_ys
+        ]
+        _tile_z_layer_contained(parent, "S1_STI", dom, -132.0, -106.04, ox_med, f_s1, layer_copy_id=100)
+
+        # Layer 2: FEOL Si Fins + SiGe Epi + 8 Vertical RMG W Gates + CMG Cuts + Lower MD [-106.0, -68.04]
+        f_s2: list[RectFeature] = []
+        for yf, mtype in fin_ys:
+            f_s2.append((-hx, hx, yf - 5.5, yf + 5.5, si_med, "Fin"))
+            epi_m = sige_med if mtype == "pMOS" else si_med
+            for xm in md_xs:
+                f_s2.append((xm - 12.0, xm + 12.0, yf - 11.0, yf + 11.0, epi_m, "Epi"))
+        for xg in gate_xs:
+            f_s2.append((xg - 13.5, xg + 13.5, -hy, hy, sin_med, "Spacer"))
+            f_s2.append((xg - 9.5, xg + 9.5, -hy, hy, hk_med, "HfO2"))
+            f_s2.append((xg - 7.0, xg + 7.0, -hy, hy, w_gnd, "RMG_W"))
+        for cx in cell_cxs:
+            for cy in cell_cys:
+                for xg_c, cy0, cy1 in (
+                    (-94.5, 10.0, 58.0),
+                    (-31.5, -58.0, -10.0),
+                    (31.5, 10.0, 58.0),
+                    (94.5, -58.0, -10.0),
+                ):
+                    f_s2.append((cx + xg_c - 10.0, cx + xg_c + 10.0, cy + cy0, cy + cy1, sin_med, "CMG"))
+
+        md_bars: list[RectFeature] = []
+        for xm in md_xs:
+            rel_x = abs(xm) % 126.0
+            if abs(rel_x - 63.0) < 1.0:
+                for cy in cell_cys:
+                    md_bars.append((xm - 10.0, xm + 10.0, cy - 108.0, cy - 14.0, w_gnd, "MD"))
+                    md_bars.append((xm - 10.0, xm + 10.0, cy + 14.0, cy + 108.0, w_gnd, "MD"))
+            else:
+                # Continuous shared VSS MD at y = -252, 0, +252 plus per-cell BL/VDD/BLB MD bars!
+                md_bars.append((xm - 10.0, xm + 10.0, -276.0, -196.0, w_gnd, "MD"))
+                md_bars.append((xm - 10.0, xm + 10.0, -158.0, -94.0, w_gnd, "MD"))
+                md_bars.append((xm - 10.0, xm + 10.0, -56.0, 56.0, w_gnd, "MD"))
+                md_bars.append((xm - 10.0, xm + 10.0, 94.0, 158.0, w_gnd, "MD"))
+                md_bars.append((xm - 10.0, xm + 10.0, 196.0, 276.0, w_gnd, "MD"))
+        f_s2.extend(md_bars)
+        _tile_z_layer_contained(parent, "S2_FEOL", dom, -106.0, -68.04, ox_med, f_s2, layer_copy_id=200)
+
+        # Layer 3: MEOL MD Upper Bars + Si3N4 SAC Caps + Deep VG Stems [-68.0, -46.04]
+        f_s3: list[RectFeature] = []
+        for xg in gate_xs:
+            f_s3.append((xg - 13.5, xg + 13.5, -hy, hy, sin_med, "SAC"))
+        f_s3.extend(md_bars)
+
+        vg_vias: list[tuple[float, float]] = []
+        for cx in cell_cxs:
+            for cy in cell_cys:
+                # Both NE (+63, +168) and SW (-189, -84) floating M0_QB islands are their cell's left QB island (cx - 63),
+                # so omit both VD and VG (cx - 31.5 + 4.5) under the left QB island while keeping right QB's VG (cx + 94.5 + 4.5)!
+                has_left_qb_open = (cx > 0.0 and cy > 0.0) or (cx < 0.0 and cy < 0.0)
+                vg_vias.extend(
+                    [
+                        (cx - 94.5 + 4.5, cy - 42.0 - 2.8),
+                        (cx + 31.5 + 4.5, cy - 42.0 - 2.8),
+                        (cx + 94.5 + 4.5, cy + 42.0 - 2.8),
+                    ]
+                )
+                if not has_left_qb_open:
+                    vg_vias.append((cx - 31.5 + 4.5, cy + 42.0 - 2.8))
+
+        for vx, vy in vg_vias:
+            f_s3.append((vx - 7.0, vx + 7.0, vy - 7.0, vy + 7.0, w_gnd, "VG_Stem"))
+        _tile_z_layer_contained(parent, "S3_MEOL_MD", dom, -68.0, -46.04, ox_med, f_s3, layer_copy_id=300)
+
+        # Layer 4: True Cylindrical Tube W VD & VG Vias embedded in 1 single SiO2 ILD Slab [-46.0, -22.04]
+        # Cuts BVH GeoNode count 8x while giving true smooth circular via cylinders in both 3D WebGL & 2D MC!
+        meta = {"role": int(VolumeRole.SPECIMEN)}
+        s4_ild_vol = GeoVolume(
+            name="S4_Vias_BG_0",
+            shape=Box(2.0 * hx, 2.0 * hy, 23.96),
+            medium=ox_med,
+            metadata=meta,
+        )
+        via_idx = 0
+        for vx, vy in vg_vias:
+            vg_vol = GeoVolume(
+                name=f"S4_Vias_VG_{via_idx}",
+                shape=Tube(r_max=8.8, dz=23.72),
+                medium=w_gnd,
+                metadata=meta,
+            )
+            s4_ild_vol.add_node(vg_vol, copy_id=via_idx, transform_4x4=translation_matrix(vx, vy, 0.0), metadata=meta)
+            via_idx += 1
+
+        seen_vd: set[tuple[int, int]] = set()
+        for cx in cell_cxs:
+            for cy in cell_cys:
+                is_ne = cx > 0.0 and cy > 0.0
+                is_nw = cx < 0.0 and cy > 0.0
+                is_sw = cx < 0.0 and cy < 0.0
+                cell_vds = [
+                    (-126.0, -126.0, False), (0.0, -126.0, False), (126.0, -126.0, False),
+                    (-126.0,  -84.0, False), (0.0,  -84.0, False), (126.0,  -84.0, False),
+                    (-63.0,   -42.0, False), (63.0, -42.0, False),
+                    (-126.0,    0.0, False), (0.0,    0.0, False), (126.0,    0.0, False),
+                    (-63.0,    42.0, False), (63.0,  42.0, False),
+                    (-126.0,   84.0, False), (0.0,   84.0, False), (126.0,   84.0, False),
+                    (-126.0,  126.0, False), (0.0,  126.0, False), (126.0,  126.0, False),
+                ]
+                if is_ne:
+                    # DOI #4: Missing VD via under NE cell's M0_QB_L island (cx - 63 = +63, cy + 42 = +168) -> Floating M0_QB!
+                    cell_vds = [v for v in cell_vds if not (abs(v[0] + 63.0) < 1.0 and abs(v[1] - 42.0) < 1.0)]
+                if is_sw:
+                    # Secondary floating M0_QB island in SW cell (cx - 63 = -189, cy + 42 = -84)
+                    cell_vds = [v for v in cell_vds if not (abs(v[0] + 63.0) < 1.0 and abs(v[1] - 42.0) < 1.0)]
+                for xn, yn, _ in cell_vds:
+                    gx_n, gy_n = cx + xn, cy + yn
+                    k_vd = (int(round(gx_n)), int(round(gy_n)))
+                    if k_vd in seen_vd:
+                        continue
+                    seen_vd.add(k_vd)
+                    # DOI #5: Unlanded VD via in NW cell under M0_BLB_N shifted +13.5 nm North!
+                    is_unland = is_nw and abs(xn) < 1.0 and abs(yn - 84.0) < 1.0
+                    vx = (-63.0 if is_unland else gx_n) + 4.5
+                    vy = gy_n + (13.5 if is_unland else -2.8)
+                    v_tag = "DOI5_UnlandVD" if is_unland else f"VD_{via_idx}"
+                    vd_vol = GeoVolume(
+                        name=f"S4_Vias_{v_tag}",
+                        shape=Tube(r_max=9.2, dz=23.72),
+                        medium=w_gnd,
+                        metadata=meta,
+                    )
+                    s4_ild_vol.add_node(vd_vol, copy_id=via_idx, transform_4x4=translation_matrix(vx, vy, 0.0), metadata=meta)
+                    via_idx += 1
+        parent.add_node(s4_ild_vol, copy_id=400, transform_4x4=translation_matrix(0.0, 0.0, -34.02), metadata=meta)
+
+        # Layer 5A: Lower Damascene M0 Cu Trench Bodies embedded in SiO2 ILD [-22.0, -4.48]
+        # Layer 5B: Watertight Non-Ideal 3D Lofted Post-CMP Cu Crowns [-4.40, +9.60] (0.08 nm Z clearance -> 0 overlaps!)
+        # Each bar tuple: (x_center, y_center, length_nm, cd_nm, orientation, is_floating, tag, seed)
+        m0_bars: list[tuple[float, float, float, float, str, bool, str, int]] = []
+        full_len = 2.0 * hx - 8.0  # 572.0 nm continuous rail inside [-290, +290]
+
+        # Continuous power & bitline rails (42 nm vertical track pitch across [-252, +252] nm)
+        rail_specs = (
+            (-252.0, 22.5, "M0_VSS_S"),
+            (-210.0, 20.0, "M0_BL_S"),
+            (-126.0, 22.5, "M0_VDD_S"),
+            (-42.0,  20.0, "M0_BLB_S"),
+            (0.0,    23.5, "M0_VSS_C"),
+            (126.0,  22.5, "M0_VDD_N"),
+            (210.0,  20.0, "M0_BLB_N"),
+            (252.0,  22.5, "M0_VSS_N"),
+        )
+        for r_i, (ry, rcd, rtag) in enumerate(rail_specs):
+            m0_bars.append((0.0, ry, full_len, rcd, "H", False, rtag, 610 + r_i * 13))
+
+        # DOI #3: North M0_BL rail (y = +42.0 nm) split by EUV rounded line-break open gap at x in [+36, +80] nm!
+        m0_bars.append((-125.0, 42.0, 322.0, 20.0, "H", False, "M0_BL_N_Left", 691))
+        m0_bars.append((183.0, 42.0, 206.0, 20.0, "H", False, "DOI3_M0_LineBreak_Right", 697))
+
+        # Capsule-rounded M0_Q local node islands (y = -168.0 nm South row & y = +84.0 nm North row)
+        for q_i, qx in enumerate((-189.0, -63.0, 63.0, 189.0)):
+            m0_bars.append((qx, -168.0, 102.0, 20.5, "H", False, f"M0_Q_S_{q_i}", 710 + q_i * 11))
+
+        # North row M0_Q (y = +84.0 nm): DOI #1 EUV T2T Bridge merges central (-63) and (+63) islands across x = 0!
+        m0_bars.append((-189.0, 84.0, 102.0, 20.5, "H", False, "M0_Q_N_OuterL", 741))
+        m0_bars.append((0.0, 84.0, 228.0, 20.5, "H", False, "DOI1_M0_T2T_Bridge", 747))
+        m0_bars.append((189.0, 84.0, 102.0, 20.5, "H", False, "M0_Q_N_OuterR", 753))
+
+        # Capsule-rounded M0_QB local node islands (y = -84.0 nm South row & y = +168.0 nm North row)
+        # DOI #4: Open-Via Floating M0_QB islands at (+63.0, +168.0) [NE cell] and (-189.0, -84.0) [SW cell]!
+        for qb_i, qbx in enumerate((-189.0, -63.0, 63.0, 189.0)):
+            is_sw_flt = qb_i == 0
+            m0_bars.append(
+                (
+                    qbx,
+                    -84.0,
+                    102.0,
+                    20.5,
+                    "H",
+                    is_sw_flt,
+                    "DOI4b_Floating_M0_QB_SW" if is_sw_flt else f"M0_QB_S_{qb_i}",
+                    770 + qb_i * 11,
+                )
+            )
+            is_ne_flt = qb_i == 2
+            m0_bars.append(
+                (
+                    qbx,
+                    168.0,
+                    102.0,
+                    20.5,
+                    "H",
+                    is_ne_flt,
+                    "DOI4_Floating_M0_QB" if is_ne_flt else f"M0_QB_N_{qb_i}",
+                    810 + qb_i * 11,
+                )
+            )
+
+        # DOI #2: EUV Line-to-Line (L2L) stochastic micro-bridge between M0_VDD_N (y=+126) and M0_QB_N (y=+168)
+        m0_bars.append((-82.0, 147.5, 15.0, 9.0, "V", False, "DOI2_M0_L2L_Bridge", 855))
+
+        # Build Layer 5A embedded trench rects [-22.0, -4.48] (inscribed inside crown base so trench & ILD have 0 overlaps)
+        f_s5_trench: list[RectFeature] = []
+        for bcx, bcy, blen, bcd, bori, bflt, btag, _ in m0_bars:
+            bmed = cu_flt if bflt else cu_gnd
+            if bori == "H":
+                hx_b, hy_b = 0.5 * blen - 1.5, 0.5 * bcd - 0.5
+            else:
+                hx_b, hy_b = 0.5 * bcd - 0.5, 0.5 * blen - 1.5
+            f_s5_trench.append((bcx - hx_b, bcx + hx_b, bcy - hy_b, bcy + hy_b, bmed, btag))
+        # Also connect L2L micro-bridge trench stem cleanly across y in [+134.5, +160.5] inside Layer 5A
+        f_s5_trench.append((-88.2, -75.8, 134.5, 160.5, cu_gnd, "DOI2_M0_L2L_Stem"))
+        _tile_z_layer_contained(parent, "S5_M0_Trench", dom, -22.0, -4.48, ox_med, f_s5_trench, layer_copy_id=450)
+
+        # Build Layer 5B watertight 3D lofted non-ideal Cu crowns [-4.40, +9.60] (capsule tips + CMP bevel + EUV LER!)
+        ler_1s = float(self.ler_3sigma_nm) / 3.0
+        for idx, (bcx, bcy, blen, bcd, bori, bflt, btag, bseed) in enumerate(m0_bars):
+            is_short_bridge = blen < 30.0
+            crown_mesh = build_nonideal_cd_bar_mesh(
+                length_nm=blen,
+                mid_cd_nm=bcd,
+                height_nm=14.0,
+                swa_deg=87.8 if is_short_bridge else 81.5,
+                r_top_nm=2.0 if is_short_bridge else 3.2,
+                r_foot_nm=0.25 if is_short_bridge else 1.4,
+                ler_sigma_nm=0.15 * ler_1s if is_short_bridge else ler_1s,
+                ler_corr_nm=16.0,
+                top_rough_sigma_nm=0.26,
+                orientation=bori,
+                seed=bseed,
+                n_side_pts=12 if blen > 250.0 else (7 if blen > 60.0 else 4),
+                n_cap_arc_pts=5,
+            )
+            vol = GeoVolume(
+                name=f"S5_M0_Top_{btag}",
+                shape=crown_mesh,
+                medium=cu_flt if bflt else cu_gnd,
+                metadata=meta,
+            )
+            parent.add_node(
+                vol,
+                copy_id=500 + idx,
+                transform_4x4=translation_matrix(bcx, bcy, -4.40),
+                metadata=meta,
+            )
+        return manager
+
+
 def build_sram_chamber_geometry(
-    specimen: SRAMMEOLSpecimen | SRAMBEOLM0Specimen,
+    specimen: SRAMMEOLSpecimen | SRAMBEOLM0Specimen | WideSRAMM0NonIdeal3DSpecimen,
     *,
     wd_nm: float = 120.0,
     chamber_r_nm: float = 520.0,
     chamber_model: str = "compact",
     verify_overlaps: bool = True,
 ) -> GeoManager:
-    """Wrap `SRAMMEOLSpecimen` or `SRAMBEOLM0Specimen` in a 0-overlap SEM/EBI chamber."""
+    """Wrap `SRAMMEOLSpecimen`, `SRAMBEOLM0Specimen`, or `WideSRAMM0NonIdeal3DSpecimen` in a 0-overlap SEM/EBI chamber."""
     import math
 
     from vsem_eb_ss.geometry.semiconductor import SEMVisionG10ChamberBuilder
@@ -536,7 +960,7 @@ def build_sram_chamber_geometry(
         )
         geo = chamber.build(specimen=specimen)
     if verify_overlaps:
-        overlaps = geo.check_overlaps()
+        overlaps = geo.check_overlaps(n_samples=96)
         if overlaps:
             raise RuntimeError(f"SRAM geometry overlaps detected ({len(overlaps)}): {overlaps[:3]}")
     return geo

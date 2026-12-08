@@ -51,8 +51,8 @@ from vsem_eb_ss.geometry.semiconductor import VolumeRole  # noqa: E402
 from vsem_eb_ss.geometry.shapes import Box  # noqa: E402
 from vsem_eb_ss.geometry.sram_cases import (  # noqa: E402
     RectFeature,
-    SRAMBEOLM0Specimen,
     SRAMMEOLSpecimen,
+    WideSRAMM0NonIdeal3DSpecimen,
     _tile_z_layer_boxes,
     build_sram_chamber_geometry,
 )
@@ -593,6 +593,25 @@ def _rasterize_mesh_node_z(
     return z_lo_sub, z_hi_sub, valid
 
 
+def _blur2d_separable(arr: np.ndarray, sigma_px: float) -> np.ndarray:
+    """Fast reflective separable 2D Gaussian blur for subsurface lateral multiple-scattering spread."""
+    if sigma_px <= 0.18:
+        return arr
+    ny_b, nx_b = arr.shape
+    rad = min(ny_b - 1, nx_b - 1, max(1, int(round(2.5 * sigma_px))))
+    if rad <= 0:
+        return arr
+    k = np.exp(-0.5 * (np.arange(-rad, rad + 1, dtype=np.float64) / sigma_px) ** 2)
+    k /= np.sum(k)
+    px = np.pad(arr, ((0, 0), (rad, rad)), mode="reflect")
+    tx = sum(k[i] * px[:, i : i + nx_b] for i in range(len(k)))
+    py = np.pad(tx, ((rad, rad), (0, 0)), mode="reflect")
+    return sum(k[i] * py[i : i + ny_b, :] for i in range(len(k)))
+
+
+_GUIDE_SLICE_CACHE: dict[tuple[int, int, int, float, float], tuple[np.ndarray, np.ndarray, np.ndarray, list[Any]]] = {}
+
+
 def _build_depth_aware_guide(
     geo: GeoManager,
     xs: np.ndarray,
@@ -602,82 +621,130 @@ def _build_depth_aware_guide(
     is_bse: bool,
     is_pvc: bool,
 ) -> np.ndarray:
-    """Build Kanaya-Okayama depth-attenuated 7-channel physical guide tensor (ny, nx, 7) supporting Box & TessellatedMesh."""
+    """Build Kanaya-Okayama depth-attenuated & laterally multiple-scattered 7-channel guide tensor (ny, nx, 7)."""
     ny, nx = len(ys), len(xs)
-    z_surf = np.full((ny, nx), -240.0, dtype=np.float64)
-    z_eff_surf = np.zeros((ny, nx), dtype=np.float64)
-    float_surf = np.zeros((ny, nx), dtype=np.float64)
-
-    spec_slices: list[tuple[int, int, int, int, float | np.ndarray, float | np.ndarray, np.ndarray | None, float, float]] = []
-    for node in geo.get_all_nodes():
-        vol = node.volume
-        mat = vol.medium.material
-        role = getattr(vol, "role", None) or vol.metadata.get("role")
-        if role != VolumeRole.SPECIMEN or mat.category == MaterialCategory.VACUUM:
-            continue
-        bmin, bmax = node.world_bounding_box()
-        ix0 = int(np.searchsorted(xs, float(bmin[0]) - 0.05, side="left"))
-        ix1 = int(np.searchsorted(xs, float(bmax[0]) + 0.05, side="right"))
-        iy0 = int(np.searchsorted(ys, float(bmin[1]) - 0.05, side="left"))
-        iy1 = int(np.searchsorted(ys, float(bmax[1]) + 0.05, side="right"))
-        if ix1 <= ix0 or iy1 <= iy0:
-            continue
-        v_low = vol.name.lower()
-        is_fl = 1.0 if (
-            getattr(vol.medium, "is_floating_conductor", False)
-            or getattr(vol.medium, "is_floating", False)
-            or "floating" in v_low
-            or "open" in v_low
-            or "isolated" in v_low
-        ) else 0.0
-        zeff = float(mat.Z_eff)
-        if isinstance(vol.shape, Box):
-            z_lo, z_hi = float(bmin[2]), float(bmax[2])
-            spec_slices.append((iy0, iy1, ix0, ix1, z_lo, z_hi, None, zeff, is_fl))
-            sub_z = z_surf[iy0:iy1, ix0:ix1]
-            higher = z_hi >= (sub_z - 1.0e-4)
-            if np.any(higher):
-                sub_z[higher] = z_hi
-                z_eff_surf[iy0:iy1, ix0:ix1][higher] = zeff
-                float_surf[iy0:iy1, ix0:ix1][higher] = is_fl
-        else:
-            z_lo_m, z_hi_m, mask_m = _rasterize_mesh_node_z(node, xs, ys, ix0, ix1, iy0, iy1)
-            if not np.any(mask_m):
+    cache_key = (id(geo), ny, nx, round(float(xs[0]), 3), round(float(ys[0]), 3))
+    cached = _GUIDE_SLICE_CACHE.get(cache_key)
+    if cached is not None:
+        z_surf, z_eff_surf, float_surf, spec_slices = cached
+    else:
+        z_surf = np.full((ny, nx), -240.0, dtype=np.float64)
+        z_eff_surf = np.zeros((ny, nx), dtype=np.float64)
+        float_surf = np.zeros((ny, nx), dtype=np.float64)
+        spec_slices = []
+        for node in geo.get_all_nodes():
+            vol = node.volume
+            mat = vol.medium.material
+            role = getattr(vol, "role", None) or vol.metadata.get("role")
+            if role != VolumeRole.SPECIMEN or mat.category == MaterialCategory.VACUUM:
                 continue
-            spec_slices.append((iy0, iy1, ix0, ix1, z_lo_m, z_hi_m, mask_m, zeff, is_fl))
-            sub_z = z_surf[iy0:iy1, ix0:ix1]
-            higher = mask_m & (z_hi_m >= (sub_z - 1.0e-4))
-            if np.any(higher):
-                sub_z[higher] = z_hi_m[higher]
-                z_eff_surf[iy0:iy1, ix0:ix1][higher] = zeff
-                float_surf[iy0:iy1, ix0:ix1][higher] = is_fl
+            bmin, bmax = node.world_bounding_box()
+            ix0 = int(np.searchsorted(xs, float(bmin[0]) - 0.05, side="left"))
+            ix1 = int(np.searchsorted(xs, float(bmax[0]) + 0.05, side="right"))
+            iy0 = int(np.searchsorted(ys, float(bmin[1]) - 0.05, side="left"))
+            iy1 = int(np.searchsorted(ys, float(bmax[1]) + 0.05, side="right"))
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            v_low = vol.name.lower()
+            is_fl = 1.0 if (
+                getattr(vol.medium, "is_floating_conductor", False)
+                or getattr(vol.medium, "is_floating", False)
+                or "floating" in v_low
+                or "open" in v_low
+                or "isolated" in v_low
+            ) else 0.0
+            zeff = float(mat.Z_eff)
+            wt_scale = 0.14 if len(getattr(node, "children", ())) > 0 else 1.0
+            if isinstance(vol.shape, Box):
+                z_lo, z_hi = float(bmin[2]), float(bmax[2])
+                spec_slices.append((iy0, iy1, ix0, ix1, z_lo, z_hi, None, zeff, is_fl, wt_scale))
+                sub_z = z_surf[iy0:iy1, ix0:ix1]
+                higher = z_hi >= (sub_z - 1.0e-4)
+                if np.any(higher):
+                    sub_z[higher] = z_hi
+                    z_eff_surf[iy0:iy1, ix0:ix1][higher] = zeff
+                    float_surf[iy0:iy1, ix0:ix1][higher] = is_fl
+            else:
+                z_lo_m, z_hi_m, mask_m = _rasterize_mesh_node_z(node, xs, ys, ix0, ix1, iy0, iy1)
+                if not np.any(mask_m):
+                    continue
+                spec_slices.append((iy0, iy1, ix0, ix1, z_lo_m, z_hi_m, mask_m, zeff, is_fl, wt_scale))
+                sub_z = z_surf[iy0:iy1, ix0:ix1]
+                higher = mask_m & (z_hi_m >= (sub_z - 1.0e-4))
+                if np.any(higher):
+                    sub_z[higher] = z_hi_m[higher]
+                    z_eff_surf[iy0:iy1, ix0:ix1][higher] = zeff
+                    float_surf[iy0:iy1, ix0:ix1][higher] = is_fl
+        if len(_GUIDE_SLICE_CACHE) >= 6:
+            _GUIDE_SLICE_CACHE.clear()
+        _GUIDE_SLICE_CACHE[cache_key] = (z_surf, z_eff_surf, float_surf, spec_slices)
 
     r_ko = _kanaya_okayama_ref_nm(energy_eV)
-    decay_nm = max(2.8, 0.46 * r_ko) if is_bse else max(2.0, min(5.2, 0.13 * r_ko))
+    if is_bse:
+        # Realistic metallized overburden attenuation: 3.2 kV isolates M0 + Layer-4 W vias (~20 nm),
+        # 5.5-6 kV penetrates ~38 nm buried straps/vias, and 10 kV penetrates ~83 nm across all 5 SRAM layers!
+        decay_nm = max(2.8, min(0.28 * r_ko, 11.5 + 0.048 * max(0.0, r_ko - 45.0)))
+    else:
+        decay_nm = max(2.0, min(5.2, 0.13 * r_ko))
+
+    dx_step = max(0.5, abs(float(xs[1] - xs[0]))) if nx > 1 else 3.375
+    dy_step = max(0.5, abs(float(ys[1] - ys[0]))) if ny > 1 else 3.375
+    px_step = 0.5 * (dx_step + dy_step)
+
+    # 5 depth slabs for physical Rutherford multiple-scattering lateral beam broadening:
+    # Surface (<=6 nm) stays 100% razor-sharp (sigma=0 nm), while buried vias (~35 nm -> 6.6 nm)
+    # and deep MEOL/RMG bars (~60-110 nm -> 11.5-16.5 nm) diffuse smoothly instead of forming sharp mosaic boxes!
+    slab_sigmas_nm = (0.0, 2.4, 6.6, 11.5, 16.5)
+    z_bins = np.zeros((5, ny, nx), dtype=np.float64)
+    fl_bins = np.zeros((5, ny, nx), dtype=np.float64)
+    w_bins = np.zeros((5, ny, nx), dtype=np.float64)
+
+    for iy0, iy1, ix0, ix1, z_lo_v, z_hi_v, mask_v, zeff, is_fl, wt_scale in spec_slices:
+        sub_s = z_surf[iy0:iy1, ix0:ix1]
+        d_top = np.maximum(0.0, sub_s - z_hi_v)
+        if mask_v is None:
+            min_dt = float(np.min(d_top))
+            if min_dt > 6.5 * decay_nm:
+                continue
+            d_bot = np.maximum(d_top, sub_s - z_lo_v)
+            wt = wt_scale * decay_nm * (np.exp(-d_top / decay_nm) - np.exp(-d_bot / decay_nm))
+            d_eff = 0.5 * (float(np.median(d_top)) + min(float(np.median(d_bot)), float(np.median(d_top)) + 2.0 * decay_nm))
+        else:
+            d_bot = np.maximum(d_top, sub_s - z_lo_v)
+            wt = np.where(mask_v, wt_scale * decay_nm * (np.exp(-d_top / decay_nm) - np.exp(-d_bot / decay_nm)), 0.0)
+            if not np.any(wt > 1.0e-9):
+                continue
+            d_eff = float(np.median(d_top[mask_v])) + 0.35 * min(12.0, decay_nm)
+
+        if d_eff <= 6.0:
+            b_idx = 0
+        elif d_eff <= 26.0:
+            b_idx = 1
+        elif d_eff <= 56.0:
+            b_idx = 2
+        elif d_eff <= 92.0:
+            b_idx = 3
+        else:
+            b_idx = 4
+
+        z_bins[b_idx, iy0:iy1, ix0:ix1] += zeff * wt
+        fl_bins[b_idx, iy0:iy1, ix0:ix1] += is_fl * wt
+        w_bins[b_idx, iy0:iy1, ix0:ix1] += wt
 
     z_weighted = np.zeros((ny, nx), dtype=np.float64)
     fl_weighted = np.zeros((ny, nx), dtype=np.float64)
     w_norm = np.full((ny, nx), 1.0e-6, dtype=np.float64)
-    for iy0, iy1, ix0, ix1, z_lo_v, z_hi_v, mask_v, zeff, is_fl in spec_slices:
-        sub_s = z_surf[iy0:iy1, ix0:ix1]
-        d_top = np.maximum(0.0, sub_s - z_hi_v)
-        if mask_v is None:
-            if float(np.min(d_top)) > 6.5 * decay_nm:
-                continue
-            d_bot = np.maximum(d_top, sub_s - z_lo_v)
-            wt = decay_nm * (np.exp(-d_top / decay_nm) - np.exp(-d_bot / decay_nm))
-        else:
-            d_bot = np.maximum(d_top, sub_s - z_lo_v)
-            wt = np.where(mask_v, decay_nm * (np.exp(-d_top / decay_nm) - np.exp(-d_bot / decay_nm)), 0.0)
-        z_weighted[iy0:iy1, ix0:ix1] += zeff * wt
-        fl_weighted[iy0:iy1, ix0:ix1] += is_fl * wt
-        w_norm[iy0:iy1, ix0:ix1] += wt
+    for b_idx, sig_nm in enumerate(slab_sigmas_nm):
+        if not np.any(w_bins[b_idx] > 1.0e-9):
+            continue
+        sig_px = (sig_nm / px_step) if (b_idx > 0 and energy_eV >= 1400.0) else 0.0
+        z_weighted += _blur2d_separable(z_bins[b_idx], sig_px)
+        fl_weighted += _blur2d_separable(fl_bins[b_idx], sig_px)
+        w_norm += _blur2d_separable(w_bins[b_idx], sig_px)
 
     z_eff_depth = z_weighted / w_norm
-    fl_eff = np.maximum(float_surf, fl_weighted / w_norm)
+    fl_eff = _blur2d_separable(np.maximum(float_surf, fl_weighted / w_norm), 0.75)
 
-    dx_step = max(0.5, abs(float(xs[1] - xs[0]))) if nx > 1 else 3.375
-    dy_step = max(0.5, abs(float(ys[1] - ys[0]))) if ny > 1 else 3.375
     gx_phys = np.gradient(z_surf, dx_step, axis=1)
     gy_phys = np.gradient(z_surf, dy_step, axis=0)
 
@@ -730,7 +797,7 @@ def _upsample_clean_sem_view(
             wsum[y0d:y1d, x0d:x1d] += w
     clean_lo = acc / np.maximum(wsum, 1.0e-12)
 
-    # 3. Log-sum-exp stabilized Kopf Joint Bilateral Upsampling -> 160x160 (zero sidewall underflow!)
+    # 3. Log-sum-exp stabilized Kopf Joint Bilateral Upsampling -> hi_n x hi_n (zero sidewall underflow!)
     ny_h, nx_h = guide_hi.shape[:2]
     uy = np.linspace(0.0, ny_l - 1.0, ny_h)
     ux = np.linspace(0.0, nx_l - 1.0, nx_h)
@@ -762,8 +829,9 @@ def _upsample_clean_sem_view(
         pad_y = np.pad(tmp, ((rad, rad), (0, 0)), mode="edge")
         hi = sum(k1d[i] * pad_y[i : i + ny_h, :] for i in range(len(k1d)))
 
-    # 5. Smooth macro-acceptance flat-fielding (sigma=30 px ~ 101 nm removes compact-chamber 1/R^2 vignetting)
-    ff_sig = 30.0
+    # 5. Smooth macro-acceptance flat-fielding (physical ~135 nm scale removes 1/R^2 chamber vignette without beating periodic rails)
+    px_hi_nm = max(1.0, FOV_NM / float(ny_h))
+    ff_sig = max(30.0, 135.0 / px_hi_nm)
     ff_rad = min(ny_h - 1, int(round(2.0 * ff_sig)))
     kf = np.exp(-0.5 * (np.arange(-ff_rad, ff_rad + 1) / ff_sig) ** 2)
     kf /= kf.sum()
@@ -774,7 +842,7 @@ def _upsample_clean_sem_view(
     ref_f = float(np.percentile(bg_f, 68.0))
     if ref_f > 1.0e-9:
         env_f = np.maximum(bg_f, 0.30 * ref_f) / ref_f
-        hi = hi / np.power(env_f, 0.78)
+        hi = hi / np.power(env_f, 0.62)
     return hi
 
 
@@ -990,13 +1058,14 @@ def _build_case_config(case_key: str) -> dict[str, Any]:
         }
 
     if case_key == "sram_m0":
-        spec = SRAMBEOLM0Specimen(lx_nm=580.0, ly_nm=580.0)
+        spec = WideSRAMM0NonIdeal3DSpecimen(lx_nm=580.0, ly_nm=580.0)
         geo = build_sram_chamber_geometry(spec, chamber_model="g10e", verify_overlaps=False)
         return {
             "id": "06_sram_beol_m0_5layer",
-            "title": "Case 6: 3×3 Multi-Cell 5-Layer SRAM M0 Stack (540×540 nm 700 V + 10 kV)",
-            "subtitle": "540×540 nm Wide-FOV · 5-Layer 6T-SRAM M0 Cu + VD/VG + MEOL + RMG + Fin Array",
+            "title": "Case 6: 2×2 非理想 3D 五層 6T-SRAM M0 疊構 (540×540 nm · 700 V PVC 至 10 kV 透視)",
+            "subtitle": "540×540 nm 1:1 對齊 · 膠囊圓角 M0 Cu (81.5° 斜肩 + LER) → 圓柱 W VD/VG → MEOL MD → RMG W → Si Fin",
             "geometry": geo,
+            "hi_n": 224,
             "bottom_z_nm": spec.bottom_z_nm,
             "r_ch_nm": 1530.0,
             "wd_nm": 260.0,
@@ -1005,26 +1074,26 @@ def _build_case_config(case_key: str) -> dict[str, Any]:
             "beam_z_nm": 210.0,
             "default_cond_idx": 0,
             "conditions": [
-                {"id": "pvc_700v", "label": "700 V 頂層 M0 預充電 PVC", "energy_eV": 700.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": True, "acc_mode": "FLOOD_PRECHARGE", "mode_badge": "700V M0 PVC", "extractor_V_nm": -0.012, "desc": "700 V 表面 PVC：檢測頂層 36 nm Pitch M0 Cu 互連的 T2T 橋接、L2L 微橋接、BL 斷線，以及缺 VD/VG 導致的浮接 M0_QB 孤島"},
-                {"id": "lv_900v", "label": "900 V 頂層 M0 純形貌與線寬 SE", "energy_eV": 900.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "M0 CD / Topo", "extractor_V_nm": 0.0, "desc": "900 V 無預充電表面模式：精確量測 3×3 SRAM 晶胞 M0 Cu 18 nm 線寬、Tip-to-Tip 間距與 EUV 隨機缺陷幾何"},
-                {"id": "mv_3200v", "label": "3.2 kV 穿透 M0 檢視 VD/VG 疊對偏移", "energy_eV": 3200.0, "current_pA": 2.2, "dwell_ns": 68.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Via Overlay MV", "extractor_V_nm": 0.0, "desc": "3.2 kV 中能穿透頂層 22 nm M0 Cu，直接觀測第 4 層 W VD/VG 導通孔 (+4.2, -2.6 nm) 疊對偏移與 Unlanded VD"},
-                {"id": "hv_10000v", "label": "10.0 kV Elluminator 5 層全穿透 BSE", "energy_eV": 10000.0, "current_pA": 1.5, "dwell_ns": 52.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "10 kV 5-Layer", "extractor_V_nm": 0.0, "desc": "10.0 kV 高能 Elluminator 背散射：一次穿透全部 5 層 (M0 Cu → VD/VG → MEOL MD → RMG W → Si Fin) 進行跨層疊對與深埋缺陷複檢"},
+                {"id": "pvc_700v", "label": "700 V 頂層 M0 預充電 PVC", "energy_eV": 700.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": True, "acc_mode": "FLOOD_PRECHARGE", "mode_badge": "700V M0 PVC", "extractor_V_nm": -0.014, "desc": "700 V 表面預充電 PVC：清晰呈現 42 nm Pitch 非理想 3D M0 Cu 膠囊圓角、SE1 斜肩亮邊、T2T 橋接、L2L 微橋接、BL 圓端斷線，以及缺 VD/VG 導致的兩座暗黑浮接 M0_QB 孤島"},
+                {"id": "lv_900v", "label": "900 V 頂層 M0 純形貌與線寬 SE", "energy_eV": 900.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "M0 CD / Topo", "extractor_V_nm": -0.012, "desc": "900 V 無預充電浸沒表面 SE 模式：浮接 M0_QB 恢復正常銅線亮度，精確呈現 2×2 6T-SRAM 晶胞 M0 Cu 81.5° CMP 斜肩邊緣增亮、膠囊端點圓角與 3σ=1.50 nm EUV LER"},
+                {"id": "mv_3200v", "label": "3.2 kV 穿透 M0 檢視圓形 VD/VG 疊對", "energy_eV": 3200.0, "current_pA": 2.2, "dwell_ns": 68.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Via Overlay MV", "extractor_V_nm": -0.012, "desc": "3.2 kV 中能穿透頂層 M0 Cu：在清晰 M0 銅線輪廓下直接透視第 4 層圓柱形 W VD/VG 導通孔 (+4.5, -2.8 nm) 圓潤亮斑、左上 Unlanded VD 脫靶偏移與浮接島下方缺孔"},
+                {"id": "hv_10000v", "label": "10.0 kV Elluminator 5 層全穿透 BSE", "energy_eV": 10000.0, "current_pA": 1.6, "dwell_ns": 56.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "10 kV 5-Layer", "extractor_V_nm": -0.008, "desc": "10.0 kV 高能 Elluminator 多重散射透視：由淺至深自然疊現銳利橫向 M0 Cu 導線、圓形 W VD/VG 導通孔，以及深層多重散射柔焦之縱向 MEOL MD 與 RMG W 閘極條"},
             ],
-            "point_energy_eV": 4500.0,
-            "review_energy_eV": 6500.0,
+            "point_energy_eV": 3200.0,
+            "review_energy_eV": 5800.0,
             "scan_points_xy": [
-                (0.0, 0.0),          # ★ Pt #0: Dense Interaction Volume showcase through M0_VDD Cu -> W VD -> W MD -> Si stack!
-                (-112.5, -36.0),     # Pt #1: DOI #1 EUV M0 Tip-to-Tip Cu Bridge
-                (-54.0, 18.0),       # Pt #2: DOI #2 EUV M0 Line-to-Line Micro-Bridge
-                (26.0, -72.0),       # Pt #3: DOI #3 EUV M0 BL Line-Break Open
-                (62.0, 36.0),        # Pt #4: DOI #4 Open-VD/VG Floating M0_QB Cu Island
-                (-95.8, 82.5),       # Pt #5: DOI #5 Unlanded W VD Via under M0_BLB
-                (-138.0, 252.0),     # Pt #6: Secondary cell Floating M0_QB Island (-200,+216 cell)
-                (-50.0, -36.0),      # Pt #7: Grounded M0_Q over W VD & MD_Q
-                (100.0, -108.0),     # Pt #8: M0_VSS rail over grounded VD stack
-                (200.0, 0.0),        # Pt #9: East cell M0_VDD rail intersection
-                (-200.0, -144.0),    # Pt #10: South-West cell M0_BLB rail
-                (175.0, 180.0),      # Pt #11: North-East cell M0_Q / buried RMG W intersection
+                (0.0, 0.0),          # ★ Pt #0: Dense Interaction Volume showcase through central M0_VSS Cu -> W VD -> W MD -> Si stack!
+                (0.0, 84.0),         # Pt #1: DOI #1 EUV M0_Q Tip-to-Tip (T2T) Cu Bridge
+                (-82.0, 147.5),      # Pt #2: DOI #2 EUV M0 Line-to-Line (L2L) Micro-Bridge
+                (82.5, 42.0),        # Pt #3: DOI #3 EUV M0_BL Rounded Line-Break Capsule Tip
+                (63.0, 168.0),       # Pt #4: DOI #4 Open-Via Floating M0_QB 3D Cu Island (NE cell)
+                (-58.5, 223.5),      # Pt #5: DOI #5 Unlanded W VD Via protruding North of M0_BLB_N
+                (-189.0, -84.0),     # Pt #6: Secondary SW cell Open-Via Floating M0_QB Cu Island
+                (-63.0, 84.0),       # Pt #7: Grounded M0_Q crown over W VD & MD_Q
+                (126.0, 126.0),      # Pt #8: NE cell M0_VDD_N rail over grounded W VD stack
+                (-126.0, -126.0),    # Pt #9: SW cell M0_VDD_S rail over grounded W VD stack
+                (31.5, -21.0),       # Pt #10: SiO2 dielectric space directly over buried RMG W gate
+                (189.0, -168.0),     # Pt #11: SE cell grounded M0_Q capsule island
             ],
             "seed": 6401,
         }
@@ -1263,8 +1332,10 @@ def _run_multi_condition_2d_sem(
     vram_limit_gb: float = 24.0,
 ) -> tuple[SEMImage, dict[str, np.ndarray], list[dict[str, Any]], Any, dict[str, Any]]:
     geo: GeoManager = cfg["geometry"]
-    xs_hi = -0.5 * FOV_NM + (np.arange(HI_N, dtype=np.float64) + 0.5) * HI_PX_NM
-    ys_hi = -0.5 * FOV_NM + (np.arange(HI_N, dtype=np.float64) + 0.5) * HI_PX_NM
+    hi_n = int(cfg.get("hi_n", HI_N))
+    hi_px = FOV_NM / float(hi_n)
+    xs_hi = -0.5 * FOV_NM + (np.arange(hi_n, dtype=np.float64) + 0.5) * hi_px
+    ys_hi = -0.5 * FOV_NM + (np.arange(hi_n, dtype=np.float64) + 0.5) * hi_px
 
     dets = _make_clean_detectors()
     fast_eng = TransportEngine(
@@ -1312,15 +1383,19 @@ def _run_multi_condition_2d_sem(
         t_c = time.perf_counter()
         e_eV = float(cond["energy_eV"])
         is_pvc = bool(cond["is_pvc"])
-        use_compact_mc = ("sram" in cfg["id"]) or ("har" in cfg["id"])
-        if "cdsem" in cfg["id"]:
+        is_sram_m0 = "06_sram" in cfg["id"]
+        use_compact_mc = ("sram" in cfg["id"] and not is_sram_m0) or ("har" in cfg["id"])
+        if is_sram_m0:
+            # Nyquist-safe MC grid for 42 nm M0 pitch & 18.4 nm Tube vias (14.2 nm/px LV = 3.0x oversampled -> zero Moire!)
+            mc_n = 38 if e_eV <= 1500.0 else (28 if e_eV >= 8500.0 else 32)
+        elif "cdsem" in cfg["id"]:
             mc_n = 38 if e_eV <= 1500.0 else 30
         elif use_compact_mc:
             mc_n = 28 if e_eV <= 1500.0 else (22 if e_eV >= 8500.0 else 25)
         else:
             mc_n = 34 if e_eV <= 1500.0 else 30
         if high_res:
-            mc_n = min(HI_N, int(round(mc_n * 1.45)))
+            mc_n = min(hi_n, int(round(mc_n * 1.45)))
         mc_px = FOV_NM / mc_n
         xs_lo = -0.5 * FOV_NM + (np.arange(mc_n, dtype=np.float64) + 0.5) * mc_px
         ys_lo = -0.5 * FOV_NM + (np.arange(mc_n, dtype=np.float64) + 0.5) * mc_px
@@ -1415,6 +1490,9 @@ def _run_multi_condition_2d_sem(
         g_hi_se = _build_depth_aware_guide(geo, xs_hi, ys_hi, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc)
         g_lo_bse = _build_depth_aware_guide(geo, xs_lo, ys_lo, energy_eV=e_eV, is_bse=True, is_pvc=False)
         g_hi_bse = _build_depth_aware_guide(geo, xs_hi, ys_hi, energy_eV=e_eV, is_bse=True, is_pvc=False)
+        if is_sram_m0:
+            g_lo_se[:, :, 3:5] *= 0.25
+            g_hi_se[:, :, 3:5] *= 0.25
 
         raw_lo_map: dict[str, np.ndarray] = {
             "InLens": inlens_pvc,
@@ -1444,16 +1522,16 @@ def _run_multi_condition_2d_sem(
                 g_hi_bse if use_bse_guide else g_hi_se,
                 radius=9,
                 sigma_xy=6.8,
-                sigma_guide=0.70,
-                psf_sigma_px=0.64,
+                sigma_guide=0.95 if is_sram_m0 else 0.70,
+                psf_sigma_px=0.80 if is_sram_m0 else 0.64,
             )
 
-        s0 = hi_views.get("BSE_SEG_0", np.zeros((HI_N, HI_N)))
-        s1 = hi_views.get("BSE_SEG_1", np.zeros((HI_N, HI_N)))
-        s2 = hi_views.get("BSE_SEG_2", np.zeros((HI_N, HI_N)))
-        s3 = hi_views.get("BSE_SEG_3", np.zeros((HI_N, HI_N)))
-        lf = hi_views.get("BSE_LOW_FRONT", np.zeros((HI_N, HI_N)))
-        lr = hi_views.get("BSE_LOW_REAR", np.zeros((HI_N, HI_N)))
+        s0 = hi_views.get("BSE_SEG_0", np.zeros((hi_n, hi_n)))
+        s1 = hi_views.get("BSE_SEG_1", np.zeros((hi_n, hi_n)))
+        s2 = hi_views.get("BSE_SEG_2", np.zeros((hi_n, hi_n)))
+        s3 = hi_views.get("BSE_SEG_3", np.zeros((hi_n, hi_n)))
+        lf = hi_views.get("BSE_LOW_FRONT", np.zeros((hi_n, hi_n)))
+        lr = hi_views.get("BSE_LOW_REAR", np.zeros((hi_n, hi_n)))
         hi_views["BSE_A_plus_B"] = s0 + s1 + s2 + s3
         hi_views["BSE_A_minus_B"] = (s0 + s3) - (s1 + s2)
         hi_views["BSE_LOW_SUM"] = lf + lr
@@ -1498,7 +1576,7 @@ def _run_multi_condition_2d_sem(
     def_cond = cfg["conditions"][default_idx]
     sem_hi = SEMImage(
         channels=primary_hi_channels,
-        pixel_size_nm=HI_PX_NM,
+        pixel_size_nm=hi_px,
         dwell_time_ns=float(def_cond["dwell_ns"]),
         scan_rate_MHz=round(1000.0 / float(def_cond["dwell_ns"]), 3),
         frame_count=1,
@@ -1629,12 +1707,13 @@ def _run_12point_dense_pt0_interaction(
     """Run full-physics (1 eV cutoff, Auger + Char/Brem X-ray) cascade with DENSE Point #0 teardrop burst."""
     geo: GeoManager = cfg["geometry"]
     compiled = geo.compile()
+    is_sram_m0 = "06_sram" in cfg["id"]
     em_col = _make_g10e_collection_field(
         cfg["r_ch_nm"],
         cfg["wd_nm"],
         etd_bias_V=245.0,
         b0_T=0.044,
-        extractor_V_nm=-0.015 if "har" in cfg["id"] else 0.0,
+        extractor_V_nm=-0.015 if ("har" in cfg["id"] or is_sram_m0) else 0.0,
     )
 
     pts_xy: list[tuple[float, float]] = list(cfg["scan_points_xy"])
@@ -1650,8 +1729,11 @@ def _run_12point_dense_pt0_interaction(
     all_vertices: list[SimVertex] = []
     all_hits: list[DetectorSimHit] = []
 
-    # Wave 1: High-statistics DENSE burst at Scan Point #0 (ix=0, iy=0 -> 75 PEs with EM!) + 11 PEs at Points #1..#11
-    init_pe_map = {k: (75 if k == (0, 0) else 11) for k in pt_coords}
+    # Wave 1: High-statistics DENSE burst at Scan Point #0 + Points #1..#11
+    # (In high-Z Cu/W 3D mesh stacks, each 3.2 kV 1-eV PE spawns ~150 cascade tracks -> 16 PEs yield >2,300 Pt#0 tracks in ~45s!)
+    w1_pt0_pe = 9 if is_sram_m0 else 75
+    w1_other_pe = 1 if is_sram_m0 else 11
+    init_pe_map = {k: (w1_pt0_pe if k == (0, 0) else w1_other_pe) for k in pt_coords}
     evs_w1 = _make_beam_events(
         pt_coords,
         sorted(pt_coords.keys(), key=lambda k: (k[1], k[0])),
@@ -1674,11 +1756,11 @@ def _run_12point_dense_pt0_interaction(
     res_w1 = eng_w1.run(compiled, evs_w1, em_field=em_col, backend="cpu", record_trajectories=True)
     _append_sim_batch(all_events, all_tracks, all_vertices, all_hits, evs_w1, res_w1.tracks, res_w1.vertices, res_w1.detector_hits)
 
-    # Wave 1B: Field-free BSE/X-ray burst on Scan Point #0 (55 PEs -> total 130 PEs & >1,800 cascade tracks on Point #0!)
+    # Wave 1B: Field-free BSE/X-ray burst on Scan Point #0 (>1,800-2,400 cascade tracks on Point #0!)
     evs_pt0_bse = _make_beam_events(
         pt_coords,
         [(0, 0)],
-        n_pe_map={(0, 0): 55},
+        n_pe_map={(0, 0): (7 if is_sram_m0 else 55)},
         beam_z_nm=float(cfg["beam_z_nm"]),
         energy_eV=float(cfg["point_energy_eV"]),
         probe_sigma_nm=0.40,
@@ -1734,6 +1816,8 @@ def _run_12point_dense_pt0_interaction(
         use_e = float(cfg["review_energy_eV"] if round_idx >= 1 else cfg["point_energy_eV"])
         if round_idx >= 1 and "har" in cfg["id"]:
             probe_sig = 28.0
+        elif round_idx >= 1 and is_sram_m0:
+            probe_sig = 36.0
         elif round_idx >= 1 and "beol_cdsem" in cfg["id"]:
             probe_sig = 30.0 if round_idx < 3 else 38.0
         else:
@@ -1764,7 +1848,8 @@ def _run_12point_dense_pt0_interaction(
             _append_sim_batch(all_events, all_tracks, all_vertices, all_hits, b_evs, res_em.tracks, res_em.vertices, res_em.detector_hits)
 
         if need_bse_px:
-            n_bse_pe = 28 if ("har" in cfg["id"] or "beol_cdsem" in cfg["id"]) else (20 if round_idx < 4 else 28)
+            only_need_bse_low = all(counts[k]["det_bse_annular"] >= min_hits_per_det for k in need_bse_px)
+            n_bse_pe = 52 if only_need_bse_low else (28 if ("har" in cfg["id"] or "beol_cdsem" in cfg["id"] or is_sram_m0) else (20 if round_idx < 4 else 28))
             b_evs2 = _make_beam_events(
                 pt_coords,
                 need_bse_px,
@@ -1775,7 +1860,7 @@ def _run_12point_dense_pt0_interaction(
                 rng=rng,
                 t0_ns=1050.0 + round_idx * 100.0,
             )
-            eng_bse = TransportEngine(seed=cfg["seed"] + 700 + round_idx, min_energy_eV=4.2, max_generation=2, record_vertices=True)
+            eng_bse = TransportEngine(seed=cfg["seed"] + 700 + round_idx, min_energy_eV=35.0, max_generation=1, record_vertices=True)
             res_bse = eng_bse.run(compiled, b_evs2, em_field=None, backend="cpu", record_trajectories=True)
             _append_sim_batch(all_events, all_tracks, all_vertices, all_hits, b_evs2, res_bse.tracks, res_bse.vertices, res_bse.detector_hits)
 

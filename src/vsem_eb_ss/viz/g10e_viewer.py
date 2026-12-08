@@ -158,10 +158,24 @@ def _field_slice_to_payload(field_source: Any) -> dict[str, Any] | None:
 
 def _infer_specimen_layer_label(path: str, mat_name: str) -> str:
     leaf = path.strip("/").split("/")[-1]
+    lower = leaf.lower()
+    if lower.startswith("s5_m0"):
+        if "floating" in lower:
+            return "S5_M0_Floating_PVC"
+        return "S5_M0_Cu"
+    if lower.startswith("s4_via"):
+        return "S4_VD_VG_Vias"
+    if lower.startswith("s3_meol"):
+        return "S3_MEOL_MD"
+    if lower.startswith("s2_feol"):
+        return "S2_FEOL_RMG"
+    if lower.startswith("s1_sti"):
+        return "S1_STI_Fins"
+    if lower.startswith("s0_sub"):
+        return "S0_Si_Bulk"
     m_sram = re.match(r"^(S\d+_[A-Za-z0-9]+)", leaf)
     if m_sram:
         return m_sram.group(1)
-    lower = leaf.lower()
     if "sub" in lower:
         return "0_Substrate"
     if "sti" in lower or "floor" in lower:
@@ -179,6 +193,51 @@ def _infer_specimen_layer_label(path: str, mat_name: str) -> str:
     return f"Layer_{mat_name}"
 
 
+def _resolve_specimen_3d_style(node: GeoNode, path: str, layer: str, mat_name: str) -> tuple[str, float, str]:
+    """Return (hex_color, opacity, role_tag) with distinct layer palette for multi-layer SRAM & floating PVC nodes."""
+    leaf_low = path.strip("/").split("/")[-1].lower()
+    mat = node.volume.medium.material
+    is_flt = bool(getattr(node.volume.medium, "is_floating_conductor", False)) or ("floating" in leaf_low)
+    is_doi = ("doi" in leaf_low) or ("bridge" in leaf_low) or ("unland" in leaf_low)
+
+    if layer.startswith("S5_M0"):
+        if is_flt:
+            return "#ff5d73", 0.96, "SPECIMEN"
+        if is_doi:
+            return "#ffae52", 0.96, "SPECIMEN"
+        return "#e88b4d", 0.95, "SPECIMEN"
+    if layer == "S4_VD_VG_Vias":
+        if mat_name == "W":
+            return ("#ff9f1c" if is_doi else "#ffd166"), 0.95, "SPECIMEN"
+    if layer == "S3_MEOL_MD":
+        if is_flt:
+            return "#ff5d73", 0.95, "SPECIMEN"
+        if mat_name == "W":
+            return "#4ea8de", 0.92, "SPECIMEN"
+        if mat_name == "Si3N4":
+            return "#52b788", 0.22, "SPECIMEN"
+    if layer == "S2_FEOL_RMG":
+        if mat_name == "W":
+            return "#a371f7", 0.92, "SPECIMEN"
+        if "sige" in mat_name.lower() or "epi" in leaf_low:
+            return "#39c5cf", 0.90, "SPECIMEN"
+        if mat_name == "Si":
+            return "#3fb950", 0.92, "SPECIMEN"
+        if mat_name in ("HfO2", "Si3N4"):
+            return "#64748b", 0.20, "SPECIMEN"
+    if layer == "S1_STI_Fins" and mat_name == "Si":
+        return "#2ea043", 0.90, "SPECIMEN"
+    if layer == "S0_Si_Bulk" and mat_name == "Si":
+        return "#2b3a4a", 0.88, "SPECIMEN"
+
+    color, opacity = resolve_volume_style(node)
+    if is_flt:
+        return "#ff5d73", max(float(opacity), 0.92), "SPECIMEN"
+    if mat.category == MaterialCategory.INSULATOR and mat_name in ("SiO2", "PMMA"):
+        opacity = min(float(opacity), 0.28)
+    return color, float(opacity), "SPECIMEN"
+
+
 def _serialize_specimen_meshes(
     geometry: GeoManager | Mapping[str, trimesh.Trimesh] | None,
     *,
@@ -189,12 +248,14 @@ def _serialize_specimen_meshes(
     if geometry is None:
         return [], 240.0
 
-    grouped_verts: dict[tuple[str, str, str, float], list[np.ndarray]] = defaultdict(list)
-    grouped_faces: dict[tuple[str, str, str, float], list[np.ndarray]] = defaultdict(list)
-    grouped_offsets: dict[tuple[str, str, str, float], int] = defaultdict(int)
-    grouped_sample_name: dict[tuple[str, str, str, float], str] = {}
+    grouped_verts: dict[tuple[str, str, str, float, str], list[np.ndarray]] = defaultdict(list)
+    grouped_faces: dict[tuple[str, str, str, float, str], list[np.ndarray]] = defaultdict(list)
+    grouped_offsets: dict[tuple[str, str, str, float, str], int] = defaultdict(int)
+    grouped_sample_name: dict[tuple[str, str, str, float, str], str] = {}
     bbox_min: np.ndarray | None = None
     bbox_max: np.ndarray | None = None
+    ild_bg_bmin: np.ndarray | None = None
+    ild_bg_bmax: np.ndarray | None = None
 
     def _accum_bounds(v: np.ndarray) -> None:
         nonlocal bbox_min, bbox_max
@@ -223,12 +284,18 @@ def _serialize_specimen_meshes(
             if verts.size == 0 or faces.size == 0:
                 continue
             _accum_bounds(verts)
-            color, opacity = resolve_volume_style(node)
-            # Make dielectric/ILD layers semi-transparent so buried vias/gates show cleanly in 3D
-            if mat.category == MaterialCategory.INSULATOR and mat.name in ("SiO2", "PMMA"):
-                opacity = min(opacity, 0.34)
+
+            leaf_low = path.strip("/").split("/")[-1].lower()
+            if "_bg_" in leaf_low and mat.category == MaterialCategory.INSULATOR and mat.name in ("SiO2", "PMMA"):
+                vmin = verts.min(axis=0)
+                vmax = verts.max(axis=0)
+                ild_bg_bmin = vmin if ild_bg_bmin is None else np.minimum(ild_bg_bmin, vmin)
+                ild_bg_bmax = vmax if ild_bg_bmax is None else np.maximum(ild_bg_bmax, vmax)
+                continue
+
             layer = _infer_specimen_layer_label(path, mat.name)
-            key = (layer, mat.name, color, round(float(opacity), 2))
+            color, opacity, role_tag = _resolve_specimen_3d_style(node, path, layer, mat.name)
+            key = (layer, mat.name, color, round(float(opacity), 2), role_tag)
             off = grouped_offsets[key]
             grouped_verts[key].append(verts)
             grouped_faces[key].append(faces + off)
@@ -245,16 +312,26 @@ def _serialize_specimen_meshes(
             _accum_bounds(verts)
             color = _infer_mesh_color(str(name), idx, None)
             layer = _infer_specimen_layer_label(str(name), "Mesh")
-            key = (layer, "Mesh", color, 0.88)
+            key = (layer, "Mesh", color, 0.88, "SPECIMEN")
             off = grouped_offsets[key]
             grouped_verts[key].append(verts)
             grouped_faces[key].append(faces + off)
             grouped_offsets[key] = off + int(verts.shape[0])
             grouped_sample_name.setdefault(key, str(name).lstrip("/"))
 
+    if ild_bg_bmin is not None and ild_bg_bmax is not None:
+        ext = np.maximum(0.2, ild_bg_bmax - ild_bg_bmin)
+        ctr = 0.5 * (ild_bg_bmin + ild_bg_bmax)
+        shell_tm = trimesh.creation.box(extents=ext)
+        shell_tm.apply_translation(ctr)
+        s_key = ("ILD_Dielectric", "SiO2", "#7fb3d5", 0.07, "ILD_SHELL")
+        grouped_verts[s_key].append(np.asarray(shell_tm.vertices, dtype=np.float64))
+        grouped_faces[s_key].append(np.asarray(shell_tm.faces, dtype=np.int64))
+        grouped_sample_name[s_key] = "ILD_Dielectric_Shell"
+
     out_meshes: list[dict[str, Any]] = []
     for key in sorted(grouped_verts.keys(), key=lambda k: k[0]):
-        layer, mat_name, color, opacity = key
+        layer, mat_name, color, opacity, role_tag = key
         v_all = np.vstack(grouped_verts[key])
         f_all = np.vstack(grouped_faces[key])
         out_meshes.append(
@@ -262,6 +339,7 @@ def _serialize_specimen_meshes(
                 "name": grouped_sample_name[key],
                 "layer": layer,
                 "material": mat_name,
+                "role": role_tag,
                 "color": color,
                 "opacity": opacity,
                 "vertices": [round(float(x), 2) for x in v_all.ravel()],

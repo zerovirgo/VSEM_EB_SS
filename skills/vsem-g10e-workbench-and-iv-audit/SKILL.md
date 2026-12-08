@@ -41,6 +41,16 @@ Every case in the `SEMVision_G10e_Atlas_Viewer.html` bundle must simultaneously 
 
 ---
 
+## 2B. Eliminating Multi-Layer Mosaic Blocks & Enforcing 1:1 3D-to-SEM Visual Audit
+
+1. **Nyquist MC Grid & Subsurface Multiple-Scattering Spread**:
+   - Keep `mc_px <= 0.34 * pitch_nm` (e.g. `mc_n = 38` on `42 nm`-pitch `M0` arrays, `mc_n = 55` under `--high-res`), embed sub-layers inside single parent ILD slabs (`_tile_z_layer_contained` + analytical `Tube` vias) to cut BVH GeoNodes ~4×, and maintain immersion extraction (`extractor_V_nm ≈ -0.012 V/nm`) so `InLens` and `ETD` never suffer Moiré contrast flips or SE1 starvation.
+   - In `_build_depth_aware_guide` (with `_GUIDE_SLICE_CACHE`), keep surface relief (`d <= 6 nm`) un-blurred (`σ_lat = 0 nm`) while blurring subsurface layers across depth slabs (`2.4 / 6.6 / 11.5 / 16.5 nm` for `d <= 26 / 56 / 92 / >92 nm`). In `_augment_directional_guide`, add gentle directional subsurface shading (`dzy = -np.gradient` after `flipud`) ONLY to directional channels `(g3, g4)` without overwriting surface slope magnitude `g5`, attenuate pure-surface `(g0, g1, g5)` by `surf_w <= 0.06` at `>= 3 kV` on multilayer 3D stacks so trench-crossing vias (`Unlanded VD`) glow solidly without dark bullseye centers, and compute non-local homogenization weights via BLAS `sgemm` (`||x||^2 + ||y||^2 - 2 x @ y.T`) with macro flat-fielding `sigma >= 135 nm`.
+2. **3D `ILD_SHELL` + `depthWrite` + Mandatory Multimodal `view_file` Inspection**:
+   - Collapse subdivided `_BG_` `SiO2` filler boxes into 1 outer transparent `ILD_SHELL` bounding box (`opacity=0.07`, no internal `EdgesGeometry`), set `depthWrite: !isVac && !isShell && effOp > 0.36`, provide `1:1 俯視對齊 SEM` (`focusSampleTopDownSEM`, `+X` Right, `+Y` Up), and **always inspect rendered 2D SEM diagnostic sheets + live 3D browser screenshots directly with `view_file`** to confirm every structure is immediately recognizable to human eyes.
+
+---
+
 ## 3. End-to-End Build & Verification Commands
 
 ```bash

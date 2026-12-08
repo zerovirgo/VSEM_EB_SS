@@ -24,7 +24,7 @@ Before modifying simulation pipelines, 3D specimen geometries, detector digitiza
    - `03_feol_har` (`WideFEOLHAR5x5Specimen`): `5 × 5` array of `40 nm` (`130 nm` deep) HAR contact holes (under-etched blind holes, merged pair, pinched CD).
    - `04_beol` (`WideBEOL11LineSpecimen`): `11-Line` BEOL `Cu` dual-damascene array (open-via floating line, EUV micro-bridge, mouse-bite notch, staggered buried `Cu` vias).
    - `05_sram_meol` (`SRAMMEOLSpecimen`, `580 × 580 nm`): `3 × 3` periodic 6T-SRAM MEOL array (open floating `W` MD contact PVC & buried Gate-to-MD SAC short).
-   - `06_sram_m0` (`SRAMBEOLM0Specimen`, `580 × 580 nm`): `3 × 3` 5-layer 6T-SRAM `M0 Cu -> VD/VG -> MEOL -> RMG -> Fin` stack (`700 V` PVC to `10 kV` 5-layer see-through).
+   - `06_sram_m0` ([`WideSRAMM0NonIdeal3DSpecimen`](src/vsem_eb_ss/geometry/sram_cases.py), `580 × 580 nm`, `224 × 224` `2.41 nm/px`): Non-ideal 3D `2 × 2` 5-layer 6T-SRAM `M0 Cu -> cylindrical Tube W VD/VG -> MEOL MD -> RMG -> Fin` stack (`700 V` PVC to `10 kV` 5-layer see-through) with capsule-rounded `M0` tips, `81.5°` CMP beveled shoulders, `3σ_LER = 1.50 nm`, and 1:1 top-down 3D alignment.
    - `07_feol_cdsem` ([`FEOLCDSEMOrthoBarSpecimen`](src/vsem_eb_ss/geometry/cd_metrology_cases.py)): Non-ideal 3D FEOL `4 × 4` orthogonal `TiN` gate/hardmask bars on `SiO2` STI/gate-oxide floor over `Si` bulk, reverse-engineered from *Electronics* **14**(15):2973 (2025) Fig. 2 & Li/Ding *Scanning* **35**(2):127–139 (2013) (`doi:10.1002/sca.21042`).
    - `08_beol_cdsem` ([`BEOLCDSEMDamasceneTrenchSpecimen`](src/vsem_eb_ss/geometry/cd_metrology_cases.py)): Non-ideal 3D BEOL Low-k dual-damascene trench & Tip-to-Tip (`T2T`) module reverse-engineered from foundry Hitachi CD-SEM (*Electronics* **15**(4):803, 2026, Fig. 5 `Type-1 Original`) with dog-bone bulbous end rounding, ARDE RIE-lag (`55.2 / 46.8 / 38.5 nm`), `82.2°–83.4°` sloped sidewalls, and Palasantzas LER + plasma surface micro-roughness.
 
@@ -42,7 +42,7 @@ Before modifying simulation pipelines, 3D specimen geometries, detector digitiza
 
 ---
 
-## 3. Top 12 Hard-Won Pitfalls & Mandatory Safeguards (`避坑注意事項`)
+## 3. Top 14 Hard-Won Pitfalls & Mandatory Safeguards (`避坑注意事項`)
 
 1. **Eliminating Polka-Dot / Salt-and-Pepper SEM Speckles (`一顆一顆亮點`)**:
    - **Root cause**: Setting PMT/scintillator `excess_noise_factor > 1.0`, letting high-dose pixels clip `adc_v_max_V` (`1.0 V` default at high gain), or blending `15–20%` raw un-pooled MC pixel counts back into variance-stabilized images creates unnatural bright single-pixel dots on low-PE-per-pixel grids.
@@ -73,7 +73,13 @@ Before modifying simulation pipelines, 3D specimen geometries, detector digitiza
 12. **Repository Security, `.gitignore` Invariants & `< 6 MB` Standalone HTML Budget**:
     - **NEVER remove `.agents/` from `.gitignore`** (enforced by unit & e2e security tests!); commit reusable skills under [`skills/`](skills/) at repository root.
     - **NEVER** create filenames matching `*token*`, `*secret*`, `*cookie*`, or `*credential*`, and never write internal runtime credential directory paths in docs or code; always run `python scripts/check_secrets.py`.
-    - Keep `SEMVision_G10e_Atlas_Viewer.html` **`< 6,000,000` bytes** by combining co-material static meshes, encoding `160×160` views as WebP (`quality=88–90`), rounding stored polyline vertices to `0.1 nm`, and setting `compress_cases=True` (`window.VSEM_G10E_DATA.cases_gz_b64` + browser `DecompressionStream('gzip')`).
+    - Keep `SEMVision_G10e_Atlas_Viewer.html` **`< 6,000,000` bytes** by combining co-material static meshes, encoding views as WebP (`quality=88–90`), rounding stored polyline vertices to `0.1 nm`, and setting `compress_cases=True` (`window.VSEM_G10E_DATA.cases_gz_b64` + browser `DecompressionStream('gzip')`).
+13. **Eliminating Multi-Layer Periodic Mosaic Blocks (`馬賽克方塊化`) & Nyquist Moiré Contrast Flips**:
+    - Sampling dense periodic interconnects (e.g. `36–42 nm` M0 pitch) below Shannon–Nyquist (`mc_px > 0.5 * pitch`) or omitting immersion extraction field (`extractor_V_nm = 0.0` under `0.042 T` magnetic lens) causes Moiré contrast flips and dead `ETD` SE1 channels, while projecting orthogonal buried Manhattan boxes (`M0 × Via × MD × RMG`) with `0 nm` lateral scattering blur + raw `np.gradient(z_depth)` spikes carves `2×3 px` QR-code mosaic squares at `3.2–10 kV`.
+    - **Mandatory fix**: Keep `mc_px <= 14.2 nm` (`<= 0.34 * pitch`, `mc_n >= 38` at LV) with active immersion extraction (`extractor_V_nm ≈ -0.012 V/nm`), embed sub-layers inside single parent ILD slabs (`_tile_z_layer_contained` + analytical `Tube` vias) to cut BVH GeoNodes ~4×, apply depth-dependent Rutherford multiple-scattering Gaussian lateral spread ($\sigma_{\text{lat}} = 0\text{ nm}$ on top surface, `~6.6 nm` at via depth, `~11.5–16.5 nm` at deep `MEOL/RMG`), never overwrite surface slope magnitude `g5` with subsurface gradients, attenuate pure-surface guide channels (`surf_w <= 0.06`) on `>= 3 kV` multilayer BSE so trench-shadowed vias (`Unlanded VD`) never form dark bullseye holes, vectorize non-local distance matrices via BLAS `sgemm` (`||x||^2 + ||y||^2 - 2 x @ y.T`), and use macro flat-fielding `sigma >= 135 nm` so periodic lines never beat against local vignette normalization.
+14. **3D Specimen-to-2D SEM 1:1 Visual Alignment & Mandatory Multimodal Self-Inspection (`view_file`)**:
+    - Subdivided `_tile_z_layer_boxes` `*_BG_*` `SiO2` filler tiles create thousands of internal wireframe partition walls, and `depthWrite: effOp > 0.62` at `opacityScale = 0.68` disables Z-buffering on all solid metals (`0.88 * 0.68 = 0.598 <= 0.62`), rendering deep `-170 nm` substrates over `+9 nm` top copper lines.
+    - **Mandatory fix**: Collapse `_BG_` dielectric tiles into 1 outer `ILD_SHELL` bounding box (`opacity=0.07`, no internal wireframes), set `depthWrite: !isVac && !isShell && effOp > 0.36`, assign distinct per-layer colors + `1:1 俯視對齊 SEM` (`+X` Right, `+Y` Up) camera preset, and **always inspect every generated SEM micrograph & 3D screenshot directly via `view_file` (multimodal vision)** to confirm human-recognizable structure fidelity before delivery.
 
 ---
 

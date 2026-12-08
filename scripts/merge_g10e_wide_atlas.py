@@ -42,7 +42,10 @@ from vsem_eb_ss.geometry.cd_metrology_cases import (  # noqa: E402
     BEOLCDSEMDamasceneTrenchSpecimen,
     FEOLCDSEMOrthoBarSpecimen,
 )
-from vsem_eb_ss.geometry.sram_cases import SRAMBEOLM0Specimen, SRAMMEOLSpecimen  # noqa: E402
+from vsem_eb_ss.geometry.sram_cases import (  # noqa: E402
+    SRAMMEOLSpecimen,
+    WideSRAMM0NonIdeal3DSpecimen,
+)
 from vsem_eb_ss.geometry.volume import GeoManager, GeoVolume  # noqa: E402
 from vsem_eb_ss.materials.library import get_material  # noqa: E402
 from vsem_eb_ss.pipeline.imaging import normalize_lut  # noqa: E402
@@ -88,9 +91,9 @@ def _build_fast_specimen_geo(case_key: str) -> GeoManager:
         "feol_har": WideFEOLHAR5x5Specimen,
         "beol": WideBEOL11LineSpecimen,
         "sram_meol": lambda: SRAMMEOLSpecimen(lx_nm=580.0, ly_nm=580.0),
-        "sram_m0": lambda: SRAMBEOLM0Specimen(lx_nm=580.0, ly_nm=580.0),
+        "sram_m0": lambda: WideSRAMM0NonIdeal3DSpecimen(lx_nm=580.0, ly_nm=580.0),
         "feol_cdsem": lambda: FEOLCDSEMOrthoBarSpecimen(lx_nm=580.0, ly_nm=580.0),
-        "beol_cdsem": lambda: BEOLCDSEMDamasceneTrenchSpecimen(lx_nm=580.0, ly_nm=580.0, grid_n=121),
+        "beol_cdsem": lambda: BEOLCDSEMDamasceneTrenchSpecimen(lx_nm=580.0, ly_nm=580.0, grid_n=77),
     }
     spec = spec_map[case_key]()
     spec.build(mgr, world)
@@ -148,17 +151,33 @@ def _compute_ref_similarity(ref_01: np.ndarray, sim_raw: np.ndarray) -> tuple[fl
     return round(pearson_r, 3), round(float(ssim), 3)
 
 
-def _augment_directional_guide(guide_hi: np.ndarray, *, is_bse: bool) -> np.ndarray:
-    """Include subsurface Z_eff lateral gradients in guide channels so directional BSE sectors preserve relief edges."""
+def _augment_directional_guide(
+    guide_hi: np.ndarray,
+    *,
+    is_bse: bool,
+    energy_eV: float = 1000.0,
+    is_multilayer_3d: bool = False,
+) -> np.ndarray:
+    """Include gentle directional subsurface relief without polluting surface slope magnitude g5 or creating dark via rings."""
     if not is_bse:
         return guide_hi
     g = guide_hi.copy()
-    z_depth = g[:, :, 2]
+    z_depth = _gaussian_blur_2d(g[:, :, 2], sigma=1.15)
     dzx = np.gradient(z_depth, axis=1)
-    dzy = np.gradient(z_depth, axis=0)
-    g[:, :, 3] = g[:, :, 3] + 0.55 * dzx
-    g[:, :, 4] = g[:, :, 4] + 0.55 * dzy
-    g[:, :, 5] = np.hypot(g[:, :, 3], g[:, :, 4])
+    # Note: guide_hi has already been flipped via np.flipud (row 0 == +Y_world), so +Y_world derivative is -d/d(row)!
+    dzy = -np.gradient(z_depth, axis=0)
+    if is_multilayer_3d and energy_eV >= 2800.0:
+        # At >=3 kV BSE penetrates 14 nm surface Cu/SiO2 steps; surf_w <= 0.06 keeps Cu-vs-SiO2 surface step
+        # within sigma_guide (~0.45 < 0.72) so Unlanded VD and trench-crossing W bars glow solidly with zero dark pinholes!
+        surf_w = 0.06 if energy_eV < 6000.0 else 0.05
+        g[:, :, 0] *= surf_w
+        g[:, :, 1] *= surf_w
+        g[:, :, 3] = surf_w * g[:, :, 3] + 0.07 * np.tanh(0.30 * dzx)
+        g[:, :, 4] = surf_w * g[:, :, 4] + 0.07 * np.tanh(0.30 * dzy)
+        g[:, :, 5] *= surf_w
+    else:
+        g[:, :, 3] = g[:, :, 3] + 0.14 * np.tanh(0.32 * dzx)
+        g[:, :, 4] = g[:, :, 4] + 0.14 * np.tanh(0.32 * dzy)
     return g
 
 
@@ -170,6 +189,7 @@ def _batch_nonlocal_iso_guide_homogenize(
     sigma_guide: float = 0.52,
     nl_weight: float = 0.985,
     psf_sigma: float = 0.52,
+    ff_power: float = 0.88,
 ) -> dict[str, np.ndarray]:
     """Batch confidence-weighted non-local iso-guide pooling across all views sharing a guide."""
     if not arr_dict:
@@ -180,14 +200,15 @@ def _batch_nonlocal_iso_guide_homogenize(
     if (ny, nx) != guide_hi.shape[:2]:
         return dict(arr_dict)
 
+    ff_sig = max(22.0, 0.27 * float(ny))
     ff_stack = np.empty((ny, nx, len(keys)), dtype=np.float32)
     conf_stack = np.empty((ny, nx, len(keys)), dtype=np.float32)
     for k_i, k in enumerate(keys):
         arr_raw = arr_dict[k]
-        bg = _smooth_envelope(arr_raw, sigma=22.0)
+        bg = _smooth_envelope(arr_raw, sigma=ff_sig)
         ref = max(1.0e-4, float(np.percentile(bg, 75.0)))
         env = np.maximum(bg, 0.28 * ref) / ref
-        ff_stack[:, :, k_i] = (arr_raw / np.power(env, 0.88)).astype(np.float32)
+        ff_stack[:, :, k_i] = (arr_raw / np.power(env, ff_power)).astype(np.float32)
         conf_stack[:, :, k_i] = np.power(np.clip(bg / ref, 0.02, 1.4), 2.2).astype(np.float32)
 
     st = max(2, int(anchor_step))
@@ -202,11 +223,16 @@ def _batch_nonlocal_iso_guide_homogenize(
     inv_2sg = np.float32(0.5 / (sigma_guide * sigma_guide))
     nl_flat = np.empty((g_flat.shape[0], len(keys)), dtype=np.float32)
 
-    chunk = 3200
+    g_anch_t = np.ascontiguousarray(g_anch.T)
+    g_anch_n2 = np.sum(g_anch * g_anch, axis=1)[None, :]
+    chunk = 4096
     for i0 in range(0, g_flat.shape[0], chunk):
         i1 = min(g_flat.shape[0], i0 + chunk)
-        diff = g_flat[i0:i1, None, :] - g_anch[None, :, :]
-        d2 = np.sum(diff * diff, axis=-1) * inv_2sg
+        g_sub = g_flat[i0:i1]
+        d2 = np.maximum(
+            np.float32(0.0),
+            np.sum(g_sub * g_sub, axis=1, keepdims=True) + g_anch_n2 - np.float32(2.0) * (g_sub @ g_anch_t),
+        ) * inv_2sg
         d2 -= np.min(d2, axis=1, keepdims=True)
         w = np.exp(-np.minimum(d2, np.float32(40.0)))
         num = w @ ac_anch
@@ -236,41 +262,36 @@ def _batch_nonlocal_iso_guide_homogenize(
 def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> None:
     """Apply Y-aligned batch confidence-weighted non-local iso-guide homogenization to every condition's views."""
     geo = _build_fast_specimen_geo(case_key)
-    xs_hi = -0.5 * FOV_NM + (np.arange(HI_N, dtype=np.float64) + 0.5) * HI_PX_NM
-    ys_hi_asc = -0.5 * FOV_NM + (np.arange(HI_N, dtype=np.float64) + 0.5) * HI_PX_NM
 
     def_idx, pvc_ids = CASE_COND_META[case_key]
     is_cdsem = "cdsem" in case_key
-    anch_step = 3 if is_cdsem else 5
-    nl_w = 0.965 if is_cdsem else 0.985
-    sig_g = 1.05 if is_cdsem else 0.52
-    psf_s = 0.88 if is_cdsem else 0.52
+    is_sram_m0 = case_key == "sram_m0"
+    is_nonideal_3d = is_cdsem or is_sram_m0
+    anch_step = 4 if is_sram_m0 else (3 if is_cdsem else 5)
+    nl_w = 0.968 if is_sram_m0 else (0.965 if is_cdsem else 0.985)
+    sig_g = 0.68 if is_sram_m0 else (1.05 if is_cdsem else 0.52)
+    psf_s = 0.68 if is_sram_m0 else (0.88 if is_cdsem else 0.52)
+    ff_pow = 0.42 if is_sram_m0 else 0.88
+    webp_q = 90 if is_sram_m0 else 86
+
+    guide_grid_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
     for c_i, cond in enumerate(case_data.get("conditions") or []):
         cid = str(cond.get("id", ""))
         e_eV = float(cond.get("energy_eV") or 1000.0)
         is_pvc = (cid in pvc_ids) or ("PVC" in str(cond.get("mode_badge", "")))
 
-        # serialize_sem_condition encoded images with flip_y=True (row 0 = +Y = +270 nm), so flip guides to match row 0 = +Y!
-        g_se = np.flipud(_build_depth_aware_guide(geo, xs_hi, ys_hi_asc, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc))
-        g_se_iso = g_se.copy()
-        if is_cdsem:
-            # Azimuthal invariance on coaxial InLens SE views prevents Voronoi blocks around 360-deg curved capsule/dog-bone walls
-            g_se_iso[:, :, 3:5] *= 0.20
-        g_bse = _augment_directional_guide(
-            np.flipud(_build_depth_aware_guide(geo, xs_hi, ys_hi_asc, energy_eV=e_eV, is_bse=True, is_pvc=False)),
-            is_bse=True,
-        )
-
         views = cond.get("views") or {}
         snrs = cond.get("snr_by_view") or {}
         inlens_in: dict[str, np.ndarray] = {}
         etd_in: dict[str, np.ndarray] = {}
         bse_in: dict[str, np.ndarray] = {}
+        ny_v, nx_v = HI_N, HI_N
         for v_key, b64_url in list(views.items()):
             if not str(b64_url).startswith("data:image/"):
                 continue
             arr = _decode_b64_gray(b64_url)
+            ny_v, nx_v = arr.shape
             if v_key.startswith("BSE_") or v_key == "InLens_LLBSE50V":
                 bse_in[v_key] = arr
             elif v_key == "ETD":
@@ -278,25 +299,55 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
             else:
                 inlens_in[v_key] = arr
 
+        if (ny_v, nx_v) not in guide_grid_cache:
+            px_x = FOV_NM / float(nx_v)
+            px_y = FOV_NM / float(ny_v)
+            guide_grid_cache[(ny_v, nx_v)] = (
+                -0.5 * FOV_NM + (np.arange(nx_v, dtype=np.float64) + 0.5) * px_x,
+                -0.5 * FOV_NM + (np.arange(ny_v, dtype=np.float64) + 0.5) * px_y,
+            )
+        xs_hi, ys_hi_asc = guide_grid_cache[(ny_v, nx_v)]
+
+        # serialize_sem_condition encoded images with flip_y=True (row 0 = +Y = +270 nm), so flip guides to match row 0 = +Y!
+        g_se = np.flipud(_build_depth_aware_guide(geo, xs_hi, ys_hi_asc, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc))
+        g_se_iso = g_se.copy()
+        if is_nonideal_3d:
+            # Azimuthal invariance on coaxial InLens SE views prevents Voronoi blocks around 360-deg curved capsule/dog-bone walls
+            g_se_iso[:, :, 3:5] *= 0.20
+        g_bse = _augment_directional_guide(
+            np.flipud(_build_depth_aware_guide(geo, xs_hi, ys_hi_asc, energy_eV=e_eV, is_bse=True, is_pvc=False)),
+            is_bse=True,
+            energy_eV=e_eV,
+            is_multilayer_3d=is_sram_m0,
+        )
+
         clean_arrays: dict[str, np.ndarray] = {}
         clean_arrays.update(
             _batch_nonlocal_iso_guide_homogenize(
-                inlens_in, g_se_iso, anchor_step=anch_step, sigma_guide=sig_g, nl_weight=nl_w, psf_sigma=psf_s
+                inlens_in, g_se_iso, anchor_step=anch_step, sigma_guide=sig_g, nl_weight=nl_w, psf_sigma=psf_s, ff_power=ff_pow
             )
         )
         clean_arrays.update(
             _batch_nonlocal_iso_guide_homogenize(
-                etd_in, g_se, anchor_step=anch_step, sigma_guide=sig_g, nl_weight=nl_w, psf_sigma=psf_s
+                etd_in, g_se, anchor_step=anch_step, sigma_guide=sig_g, nl_weight=nl_w, psf_sigma=psf_s, ff_power=ff_pow
             )
         )
         clean_arrays.update(
             _batch_nonlocal_iso_guide_homogenize(
-                bse_in, g_bse, anchor_step=anch_step, sigma_guide=sig_g, nl_weight=nl_w, psf_sigma=psf_s
+                bse_in, g_bse, anchor_step=anch_step, sigma_guide=sig_g, nl_weight=nl_w, psf_sigma=psf_s, ff_power=ff_pow
             )
         )
 
+        if is_sram_m0 and e_eV >= 8500.0 and "InLens" in clean_arrays:
+            bse_quads = [clean_arrays[f"BSE_Sector_{q}"] for q in ("A", "B", "C", "D") if f"BSE_Sector_{q}" in clean_arrays]
+            if bse_quads:
+                bse_coax = np.mean(bse_quads, axis=0)
+                b_n = normalize_lut(bse_coax, low_percentile=0.6, high_percentile=99.4, gamma=0.95, out_dtype=np.float32)
+                i_n = normalize_lut(clean_arrays["InLens"], low_percentile=0.6, high_percentile=99.4, gamma=1.0, out_dtype=np.float32)
+                clean_arrays["InLens"] = (0.38 * i_n + 0.62 * b_n).astype(np.float64)
+
         for v_key, clean in clean_arrays.items():
-            views[v_key] = _arr2d_to_b64_webp(clean, quality=86)
+            views[v_key] = _arr2d_to_b64_webp(clean, quality=webp_q)
             snrs[v_key] = round(max(24.0, min(46.0, _estimate_sem_imaging_snr(clean) * 0.48)), 1)
         cond["snr_by_view"] = snrs
 
@@ -308,8 +359,8 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
                     fb_chs[fk] = views[fk]
                     fb_snrs[fk] = snrs.get(fk, 32.0)
             if "BSE_Sector_A" in clean_arrays and "BSE_Sector_C" in clean_arrays:
-                bse_sum = sum(clean_arrays.get(f"BSE_Sector_{q}", np.zeros((HI_N, HI_N))) for q in ("A", "B", "C", "D"))
-                fb_chs["BSE_A_plus_B"] = _arr2d_to_b64_webp(bse_sum, quality=86)
+                bse_sum = sum(clean_arrays.get(f"BSE_Sector_{q}", np.zeros((ny_v, nx_v))) for q in ("A", "B", "C", "D"))
+                fb_chs["BSE_A_plus_B"] = _arr2d_to_b64_webp(bse_sum, quality=webp_q)
                 fb_snrs["BSE_A_plus_B"] = 35.2
             case_data["channels"] = fb_chs
             case_data["snr_by_channel"] = fb_snrs
@@ -319,7 +370,7 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
                 ref_arr = _decode_b64_gray(ref_cmp["ref_sem_b64"])
                 if ref_arr.shape != clean_arrays["InLens"].shape:
                     ref_im = Image.fromarray(np.clip(ref_arr * 255.0, 0, 255).astype(np.uint8), mode="L").resize(
-                        (HI_N, HI_N), Image.Resampling.LANCZOS
+                        (nx_v, ny_v), Image.Resampling.LANCZOS
                     )
                     ref_arr = np.asarray(ref_im, dtype=np.float64) / 255.0
                 pr, ssim_v = _compute_ref_similarity(ref_arr, clean_arrays["InLens"])
@@ -330,19 +381,32 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
 
 def _merge_case_meshes(meshes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge non-DOI co-layer, co-material meshes into 1 indexed mesh per (layer, material, color) for fast WebGL & <6 MB HTML."""
+    import trimesh
+
     doi_keywords = ("doi", "bridge", "notch", "float", "open", "unland", "pinch", "merged", "short", "residue", "protrusion")
     kept_individual: list[dict[str, Any]] = []
     buckets: dict[tuple[str, str, str, str, float], list[dict[str, Any]]] = defaultdict(list)
+    has_ild_shell = any(str(m.get("role", "")) == "ILD_SHELL" for m in meshes)
+    bg_bmin: np.ndarray | None = None
+    bg_bmax: np.ndarray | None = None
 
     for m in meshes:
         nm_low = str(m.get("name", "")).lower()
+        mat_nm = str(m.get("material", "Si"))
+        if not has_ild_shell and "_bg_" in nm_low and mat_nm in ("SiO2", "PMMA"):
+            v_arr = np.asarray(m["vertices"], dtype=np.float64).reshape(-1, 3)
+            if v_arr.size:
+                vmin, vmax = v_arr.min(axis=0), v_arr.max(axis=0)
+                bg_bmin = vmin if bg_bmin is None else np.minimum(bg_bmin, vmin)
+                bg_bmax = vmax if bg_bmax is None else np.maximum(bg_bmax, vmax)
+            continue
         if any(kw in nm_low for kw in doi_keywords):
             m["vertices"] = [round(float(v), 1) for v in m["vertices"]]
             kept_individual.append(m)
             continue
         key = (
             str(m.get("layer", "Specimen")),
-            str(m.get("material", "Si")),
+            mat_nm,
             str(m.get("role", "SPECIMEN")),
             str(m.get("color", "#7aa2c4")),
             round(float(m.get("opacity", 0.88)), 2),
@@ -350,6 +414,24 @@ def _merge_case_meshes(meshes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         buckets[key].append(m)
 
     merged_out: list[dict[str, Any]] = []
+    if bg_bmin is not None and bg_bmax is not None:
+        ext = np.maximum(0.2, bg_bmax - bg_bmin)
+        ctr = 0.5 * (bg_bmin + bg_bmax)
+        shell_tm = trimesh.creation.box(extents=ext)
+        shell_tm.apply_translation(ctr)
+        merged_out.append(
+            {
+                "name": "ILD_Dielectric_Shell",
+                "layer": "ILD_Dielectric",
+                "material": "SiO2",
+                "role": "ILD_SHELL",
+                "color": "#7fb3d5",
+                "opacity": 0.07,
+                "vertices": [round(float(v), 1) for v in np.asarray(shell_tm.vertices).ravel()],
+                "faces": [int(i) for i in np.asarray(shell_tm.faces).ravel()],
+            }
+        )
+
     for (layer, mat, role, color, opacity), grp in buckets.items():
         if len(grp) == 1:
             g0 = grp[0]

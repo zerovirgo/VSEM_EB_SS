@@ -12,7 +12,7 @@
     covers:['外罩與檢修面板','#9eacb3']
   };
   const views = {
-    iso:'整機等角視圖', chamber:'試片腔與探頭核心', sample:'只看試片（試片與電子互動）', nano:'微觀試片特寫',
+    iso:'整機等角視圖', chamber:'試片腔與探頭核心', sample:'只看試片（試片與電子互動）', sem_top:'俯視對齊 SEM (1:1 nm)', nano:'微觀試片特寫',
     front:'正視圖', right:'右視圖', left:'左視圖', back:'後視圖', top:'俯視圖'
   };
   const appearances = {cut:'剖視組裝',closed:'完整外觀',core:'電子光學核心'};
@@ -62,7 +62,7 @@
   // Sample-Only (1:1 nm specimen, Detected-Only filter, Thermo Fisher Interaction Volume & physics audit) state
   let sampleEnabled=false, selectedScanPointId='all', sampleRenderPct=100, sampleAutoPct=true;
   let sampleDetectedOnly=false, sampleDetectedWithParents=false, sampleMechFilter='all', selectedVertexIdx=null;
-  let sampleSpeciesVis={}, sampleFateVis={}, selectedTrackId=null, sampleOpacityScale=0.68, showTeardrop3D=true;
+  let sampleSpeciesVis={}, sampleFateVis={}, selectedTrackId=null, sampleOpacityScale=0.78, showTeardrop3D=true;
   const SAMPLE_SPECIES_META = [
     ['PE', '一次電子 PE', '#44e6bc'],
     ['BSE', '背向散射 BSE', '#68b5ff'],
@@ -816,13 +816,17 @@
       + '<div class="profile-wrap"><canvas id="profileCanvas"></canvas>'
       + '<div class="profile-meta"><span id="profileInfoLeft">—</span><span id="profileInfoRight">—</span></div></div></div>';
 
-    html += '<div class="sim-sec"><div class="section-head"><span>4. 3D 奈米試片剝離與蒙地卡羅軌跡</span></div>'
+    html += '<div class="sim-sec"><div class="section-head"><span>4. 3D 奈米試片對照與逐層剝離</span></div>'
       + '<div class="detail-actions" style="margin-bottom:7px">'
-      + '<button class="secondary-btn ' + (nanoEnabled ? 'accent-btn' : '') + '" id="simNanoToggle">' + icon('nano') + (nanoEnabled ? '已顯示 3D 微觀試片' : '在載台顯示 3D 試片') + '</button>'
-      + '<button class="secondary-btn" id="simNanoFocus">' + icon('target') + '聚焦微結構</button>'
+      + '<button class="secondary-btn accent-btn" id="simTopDownSemBtn" title="將右側 3D 試片切換為 1:1 nm 俯視角 (+X 向右、+Y 向上)，與上方 2D SEM 影像一對一對齊">' + icon('sample') + '1:1 俯視對齊 SEM</button>'
+      + '<button class="secondary-btn ' + (sampleEnabled ? 'accent-btn' : '') + '" id="simSampleIsoBtn" title="以 1:1 nm 等角 3D 檢視多層試片結構">' + icon('cube') + '1:1 等角 3D 試片</button>'
+      + '</div>'
+      + '<div class="detail-actions" style="margin-bottom:7px">'
+      + '<button class="secondary-btn ' + (nanoEnabled ? 'accent-btn' : '') + '" id="simNanoToggle">' + icon('nano') + (nanoEnabled ? '已顯示載台疊圖' : '在機台載台疊圖') + '</button>'
+      + '<button class="secondary-btn" id="simNanoFocus">' + icon('target') + '聚焦機台載台</button>'
       + '</div>';
     if (layers.length) {
-      html += '<div style="font-size:11px;color:var(--faint);margin-top:4px">結構層剝離 (Layer Peel)</div><div class="check-grid">'
+      html += '<div style="font-size:11px;color:var(--faint);margin-top:4px">結構層剝離 (Layer Peel · 支援 1:1 試片與載台)</div><div class="check-grid">'
         + layers.map(l => '<label class="check-item"><input type="checkbox" data-nano-layer="' + esc(l) + '" ' + (nanoLayerVis[l] !== false ? 'checked' : '') + '><span>' + esc(l) + '</span></label>').join('')
         + '</div>';
     }
@@ -839,6 +843,21 @@
     $('simPanel').innerHTML = html;
     wireSimPanelEvents(presets);
     drawCompositeSEM();
+  }
+
+  function align3DTopDownWithSEM(keepCurrentTab = true) {
+    const c = currentCase();
+    if (!c || !view) return;
+    if (!sampleEnabled) {
+      toggleSampleMode(true, false, keepCurrentTab);
+    } else {
+      syncSample3DScene(false);
+    }
+    view.focusSampleTopDownSEM(c.fov_x_nm || c.span_nm || 540);
+    preset = 'sem_top';
+    if ($('viewName')) $('viewName').textContent = views.sem_top;
+    if (tab === 'sim') renderSimPanel();
+    notify('已將 3D 試片切至 1:1 俯視角 (+X 向右、+Y 向上，與 2D SEM 影像完全一對一對齊)');
   }
 
   function wireSimPanelEvents(presets) {
@@ -954,6 +973,8 @@
 
     $('semZoomBtn').onclick = openSemLightbox;
     $('dlSemPngBtn').onclick = downloadCurrentSEMPNG;
+    if ($('simTopDownSemBtn')) $('simTopDownSemBtn').onclick = () => align3DTopDownWithSEM(true);
+    if ($('simSampleIsoBtn')) $('simSampleIsoBtn').onclick = () => { toggleSampleMode(true, true, true); renderSimPanel(); };
     $('simNanoToggle').onclick = () => toggleNanoMode(!nanoEnabled, false);
     $('simNanoFocus').onclick = () => toggleNanoMode(true, true);
 
@@ -962,6 +983,7 @@
         const lk = chk.dataset.nanoLayer;
         nanoLayerVis[lk] = chk.checked;
         view?.setNanoLayerVisible(lk, chk.checked);
+        view?.setSampleLayerVisible(lk, chk.checked);
       };
     });
     $('simPanel').querySelectorAll('[data-nano-species]').forEach(chk => {
@@ -975,6 +997,7 @@
       $('nanoFieldChk').onchange = e => {
         nanoFieldVis = e.target.checked;
         view?.setNanoFieldVisible(nanoFieldVis);
+        view?.setSampleFieldVisible(nanoFieldVis);
       };
     }
   }
@@ -1193,14 +1216,14 @@
     return st;
   }
 
-  function toggleSampleMode(on, focusStage = true) {
+  function toggleSampleMode(on, focusStage = true, keepCurrentTab = false) {
     sampleEnabled = Boolean(on);
     if (sampleEnabled) {
       if (nanoEnabled) {
         nanoEnabled = false;
         syncNanoButtons();
       }
-      if (tab !== 'interact') chooseTab('interact');
+      if (!keepCurrentTab && tab !== 'interact') chooseTab('interact');
       else syncSampleButtons();
       syncSample3DScene(focusStage);
       preset = 'sample';
@@ -1636,8 +1659,9 @@
     let html = '<div class="sim-sec">'
       + '<div class="section-head"><span>只看試片 · 1:1 nm 電子互動</span><span>' + simCases.length + ' CASES</span></div>'
       + '<div class="detail-actions" style="margin-bottom:7px">'
-      + '<button class="secondary-btn ' + (sampleEnabled ? 'accent-btn' : '') + '" id="interactModeToggleBtn">' + icon('sample') + (sampleEnabled ? '已進入只看試片 (返回整機)' : '切換只看試片 3D 檢視') + '</button>'
-      + '<button class="secondary-btn" id="interactFocusBtn">' + icon('target') + '對焦試片</button>'
+      + '<button class="secondary-btn ' + (sampleEnabled ? 'accent-btn' : '') + '" id="interactModeToggleBtn">' + icon('sample') + (sampleEnabled ? '返回整機' : '只看試片 3D') + '</button>'
+      + '<button class="secondary-btn" id="interactFocusBtn">' + icon('target') + '等角對焦</button>'
+      + '<button class="secondary-btn accent-btn" id="interactTopDownBtn" title="俯視對齊 2D SEM (+X 向右、+Y 向上)">俯視對齊 SEM</button>'
       + '</div>'
       + '<select id="interactCaseSelect" class="sim-select" aria-label="選擇試片案例">'
       + simCases.map((item, idx) => '<option value="' + idx + '" ' + (idx === activeCaseIdx ? 'selected' : '') + '>' + esc(item.title) + '</option>').join('')
@@ -1811,6 +1835,7 @@
   function wireInteractPanelEvents() {
     $('interactModeToggleBtn').onclick = () => toggleSampleMode(!sampleEnabled, true);
     $('interactFocusBtn').onclick = () => { if (!sampleEnabled) toggleSampleMode(true, true); else view?.focusSample(); };
+    if ($('interactTopDownBtn')) $('interactTopDownBtn').onclick = () => align3DTopDownWithSEM(true);
     $('interactCaseSelect').onchange = e => selectSimCase(Number(e.target.value), false);
     if ($('focusPt0DenseBtn')) {
       $('focusPt0DenseBtn').onclick = () => {
@@ -2003,12 +2028,14 @@
         const lk = chk.dataset.sampleLayer;
         nanoLayerVis[lk] = chk.checked;
         view?.setSampleLayerVisible(lk, chk.checked);
+        view?.setNanoLayerVisible(lk, chk.checked);
       };
     });
     if ($('sampleFieldChk')) {
       $('sampleFieldChk').onchange = e => {
         nanoFieldVis = e.target.checked;
         view?.setSampleFieldVisible(nanoFieldVis);
+        view?.setNanoFieldVisible(nanoFieldVis);
       };
     }
   }
@@ -2292,6 +2319,10 @@
     el.onclick=e=>{const opt=e.target.closest('[data-option]');if(opt){callback(opt.dataset.option);closeMenus();}};
   }
   function chooseView(key) {
+    if (key === 'sem_top') {
+      align3DTopDownWithSEM(true);
+      return;
+    }
     if (key === 'sample') {
       toggleSampleMode(true, true);
       return;

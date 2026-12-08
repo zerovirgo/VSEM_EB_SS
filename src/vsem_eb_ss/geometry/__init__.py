@@ -52,6 +52,7 @@ from vsem_eb_ss.geometry.shapes import (
 from vsem_eb_ss.geometry.sram_cases import (
     SRAMBEOLM0Specimen,
     SRAMMEOLSpecimen,
+    WideSRAMM0NonIdeal3DSpecimen,
     build_sram_chamber_geometry,
 )
 from vsem_eb_ss.geometry.volume import (
@@ -109,6 +110,7 @@ __all__ = [
     "Via",
     "VolumeRole",
     "WaferStack",
+    "WideSRAMM0NonIdeal3DSpecimen",
     "build_bse_comp_topo_test_wafer",
     "build_cd_metrology_chamber_geometry",
     "build_chamber_geometry",
