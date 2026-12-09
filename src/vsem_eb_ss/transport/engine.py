@@ -560,15 +560,18 @@ class TransportEngine:
     ) -> tuple[int, int]:
         """Advance active vacuum electrons one adaptive Lorentz step and handle boundary hits."""
         epsil = compiled.epsil_nm
-        for i in range(wf.n_active):
-            if wf.alive[i] == 0:
-                continue
-            m = int(wf.medium_id[i])
-            if mats.mat_is_vacuum[m] != 1:
-                continue
+        n_act = wf.n_active
+        if n_act <= 0:
+            return next_vtx_id, next_hit_id
+        vac_mask = (
+            (wf.alive[:n_act] == 1)
+            & (mats.mat_is_vacuum[wf.medium_id[:n_act]] == 1)
+            & (wf.species_hint[:n_act] != SPECIES_XRAY_CHAR)
+            & (wf.species_hint[:n_act] != SPECIES_XRAY_BREM)
+        )
+        for i_np in np.flatnonzero(vac_mask):
+            i = int(i_np)
             sp = int(wf.species_hint[i])
-            if sp in (SPECIES_XRAY_CHAR, SPECIES_XRAY_BREM):
-                continue
 
             pos = wf.pos[i].copy()
             d_vec = wf.dir[i].copy()

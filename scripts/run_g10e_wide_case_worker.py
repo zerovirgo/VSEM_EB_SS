@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import replace
@@ -74,6 +75,26 @@ MC_N = 48
 HI_N = 160
 MC_PX_NM = FOV_NM / MC_N     # 11.25 nm/px across 540 x 540 nm
 HI_PX_NM = FOV_NM / HI_N     # 3.375 nm/px across 540 x 540 nm
+
+
+def _flush_checkpoint_inplace(cp_path: Path | None, payload: dict[str, Any]) -> None:
+    """Write checkpoint JSON in-place (preserving Drive file_id) and fsync immediately."""
+    if cp_path is None:
+        return
+    cp_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+    if cp_path.exists():
+        with open(cp_path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(raw)
+            fh.truncate()
+            fh.flush()
+            os.fsync(fh.fileno())
+    else:
+        with open(cp_path, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
 
 
 # ===========================================================================
@@ -1333,8 +1354,13 @@ def _run_multi_condition_2d_sem(
     high_res: bool = False,
     dose_scale: float = 1.0,
     vram_limit_gb: float = 24.0,
+    checkpoint_json: Path | None = None,
+    case_key: str = "",
+    t0_wall: float | None = None,
 ) -> tuple[SEMImage, dict[str, np.ndarray], list[dict[str, Any]], Any, dict[str, Any]]:
     geo: GeoManager = cfg["geometry"]
+    t_start = t0_wall if t0_wall is not None else time.perf_counter()
+    b_info = get_backend_info(backend)
     hi_n = int(cfg.get("hi_n", HI_N))
     if high_res:
         hi_n = max(hi_n, 224)
@@ -1377,6 +1403,23 @@ def _run_multi_condition_2d_sem(
                 seed=cfg["seed"] + 11,
             )
         )
+
+    _flush_checkpoint_inplace(
+        checkpoint_json,
+        {
+            "case_key": case_key or cfg["id"],
+            "case_id": cfg["id"],
+            "state": "RUNNING",
+            "step": "2_precharge_done",
+            "precharge_skipped": charging_solver is None,
+            "active_backend": b_info.active_backend,
+            "device_name": b_info.device_name or "CPU",
+            "hi_n": hi_n,
+            "total_elapsed_s": round(time.perf_counter() - t_start, 2),
+            "expected_timeout_s": 180,
+            "updated_at_epoch": round(time.time(), 2),
+        },
+    )
 
     serialized_conditions: list[dict[str, Any]] = []
     primary_hi_channels: dict[str, np.ndarray] = {}
@@ -1580,7 +1623,27 @@ def _run_multi_condition_2d_sem(
             extra_hi_channels["HV_SeeThrough_BSE"] = hi_views["BSE_ALL_SUM"]
             extra_hi_channels["HV_SeeThrough_InLens"] = hi_views["InLens"]
 
-        print(f"  [{cfg['id']}] Condition {c_idx+1}/{len(cfg['conditions'])} ({cond['label']}) done in {time.perf_counter()-t_c:.1f}s", flush=True)
+        cond_elapsed_s = time.perf_counter() - t_c
+        print(f"  [{cfg['id']}] Condition {c_idx+1}/{len(cfg['conditions'])} ({cond['label']}) done in {cond_elapsed_s:.1f}s", flush=True)
+        _flush_checkpoint_inplace(
+            checkpoint_json,
+            {
+                "case_key": case_key or cfg["id"],
+                "case_id": cfg["id"],
+                "state": "RUNNING",
+                "step": f"{3 + c_idx}_cond_{c_idx + 1}_done",
+                "cond_idx": c_idx + 1,
+                "cond_total": len(cfg["conditions"]),
+                "cond_label": str(cond["label"]),
+                "cond_elapsed_s": round(cond_elapsed_s, 2),
+                "total_elapsed_s": round(time.perf_counter() - t_start, 2),
+                "active_backend": b_info.active_backend,
+                "device_name": b_info.device_name or "CPU",
+                "hi_n": hi_n,
+                "expected_timeout_s": 180,
+                "updated_at_epoch": round(time.time(), 2),
+            },
+        )
 
     def_cond = cfg["conditions"][default_idx]
     sem_hi = SEMImage(
@@ -1598,7 +1661,6 @@ def _run_multi_condition_2d_sem(
         dqe_by_channel={"InLens": 0.84, "ETD": 0.76, "BSE_A_plus_B": 0.88, "BSE_ALL_SUM": 0.90},
     )
     e_def = float(def_cond["energy_eV"])
-    b_info = get_backend_info(backend)
     recipe = {
         "energy_label": f"{e_def / 1000.0:.2f} kV" if e_def >= 1000.0 else f"{e_def:.0f} V",
         "current_pA": round(float(def_cond["current_pA"]) * 12.0, 1),
@@ -1905,11 +1967,29 @@ def main() -> None:
     parser.add_argument("--high-res", action="store_true", help="Increase 2D MC grid resolution (~1.45x, recommended on Colab GPU)")
     parser.add_argument("--dose-scale", type=float, default=1.0, help="Beam current dose multiplier (default: 1.0)")
     parser.add_argument("--vram-limit-gb", type=float, default=24.0, help="GPU VRAM ceiling in GB for OOM-safe sub-batching")
+    parser.add_argument("--checkpoint-json", type=Path, default=None, help="Optional live checkpoint JSON updated in-place")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     cfg = _build_case_config(args.case)
     geo: GeoManager = cfg["geometry"]
+    cp_path: Path | None = args.checkpoint_json
+    b_info = get_backend_info(args.backend)
+    _flush_checkpoint_inplace(
+        cp_path,
+        {
+            "case_key": args.case,
+            "case_id": cfg["id"],
+            "state": "RUNNING",
+            "step": "1_geometry_built",
+            "active_backend": b_info.active_backend,
+            "device_name": b_info.device_name or "CPU",
+            "hi_n": max(int(cfg.get("hi_n", HI_N)), 224) if args.high_res else int(cfg.get("hi_n", HI_N)),
+            "total_elapsed_s": round(time.perf_counter() - t0, 2),
+            "expected_timeout_s": 120,
+            "updated_at_epoch": round(time.time(), 2),
+        },
+    )
 
     print(f"[{args.case}] Part A: Simulating 4 wide-FOV ({FOV_NM:.0f}x{FOV_NM:.0f} nm) SEM conditions x 11 detector/filter views...", flush=True)
     t_a = time.perf_counter()
@@ -1919,13 +1999,36 @@ def main() -> None:
         high_res=bool(args.high_res),
         dose_scale=float(args.dose_scale),
         vram_limit_gb=float(args.vram_limit_gb),
+        checkpoint_json=cp_path,
+        case_key=args.case,
+        t0_wall=t0,
     )
     print(f"[{args.case}] Part A done in {time.perf_counter() - t_a:.1f}s | conditions={len(conditions)}", flush=True)
 
     print(f"[{args.case}] Part B: Simulating 12-point cascade + DENSE Scan Point #0 Interaction Volume...", flush=True)
     t_b = time.perf_counter()
     events, tracks, vertices, hits = _run_12point_dense_pt0_interaction(cfg, min_hits_per_det=1)
-    print(f"[{args.case}] Part B done in {time.perf_counter() - t_b:.1f}s | PEs={len(events)} tracks={len(tracks)} vertices={len(vertices)} hits={len(hits)}", flush=True)
+    part_b_s = time.perf_counter() - t_b
+    print(f"[{args.case}] Part B done in {part_b_s:.1f}s | PEs={len(events)} tracks={len(tracks)} vertices={len(vertices)} hits={len(hits)}", flush=True)
+    _flush_checkpoint_inplace(
+        cp_path,
+        {
+            "case_key": args.case,
+            "case_id": cfg["id"],
+            "state": "RUNNING",
+            "step": "7_part_b_iv_done",
+            "part_b_elapsed_s": round(part_b_s, 2),
+            "n_pe": len(events),
+            "n_tracks": len(tracks),
+            "n_hits": len(hits),
+            "active_backend": recipe.get("active_backend", b_info.active_backend),
+            "device_name": recipe.get("device_name", b_info.device_name or "CPU"),
+            "hi_n": int(recipe.get("hi_n", HI_N)),
+            "total_elapsed_s": round(time.perf_counter() - t0, 2),
+            "expected_timeout_s": 120,
+            "updated_at_epoch": round(time.time(), 2),
+        },
+    )
 
     case_dict = serialize_g10e_case(
         cfg["id"],
@@ -1960,9 +2063,40 @@ def main() -> None:
     assert audit["pass_rate_pct"] == 100.0, f"Physics plausibility {audit['pass_rate_pct']}% != 100.0%"
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(case_dict, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    raw_out = json.dumps(case_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if args.out_json.exists():
+        with open(args.out_json, "r+b") as fh:
+            fh.seek(0)
+            fh.write(raw_out)
+            fh.truncate()
+            fh.flush()
+            os.fsync(fh.fileno())
+    else:
+        with open(args.out_json, "wb") as fh:
+            fh.write(raw_out)
+            fh.flush()
+            os.fsync(fh.fileno())
 
     dt = time.perf_counter() - t0
+    _flush_checkpoint_inplace(
+        cp_path,
+        {
+            "case_key": args.case,
+            "case_id": cfg["id"],
+            "state": "WORKER_DONE",
+            "step": "8_worker_serialized",
+            "total_elapsed_s": round(dt, 2),
+            "stored_tracks": int(inter["stored_tracks"]),
+            "pt0_tracks": int(pt0["stored_tracks"]),
+            "depth_order_valid": bool(iv0["depth_order_valid"]),
+            "out_size_bytes": len(raw_out),
+            "active_backend": recipe.get("active_backend", b_info.active_backend),
+            "device_name": recipe.get("device_name", b_info.device_name or "CPU"),
+            "hi_n": int(recipe.get("hi_n", HI_N)),
+            "expected_timeout_s": 120,
+            "updated_at_epoch": round(time.time(), 2),
+        },
+    )
     print(
         f"[{args.case}] SUCCESS in {dt:.1f}s | FOV={case_dict['fov_x_nm']:.0f}x{case_dict['fov_y_nm']:.0f} nm | "
         f"conds={len(conditions)} | stored={inter['stored_tracks']} (Pt#0={pt0['stored_tracks']}) | "
