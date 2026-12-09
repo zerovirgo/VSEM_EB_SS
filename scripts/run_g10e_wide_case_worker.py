@@ -491,7 +491,9 @@ def _make_g10e_collection_field(
         ),
     ]
     if abs(extractor_V_nm) > 1.0e-6:
-        comps.append(ExtractorField(E_ext_V_nm=extractor_V_nm, z_min_nm=-150.0, z_max_nm=wd_nm))
+        # Config extractor_V_nm stores signed E_z (negative = upward pull on q = -e);
+        # ExtractorField requires E_ext_V_nm = -E_z > 0 for upward electron extraction.
+        comps.append(ExtractorField(E_ext_V_nm=-float(extractor_V_nm), z_min_nm=-150.0, z_max_nm=wd_nm))
     return CompositeEMField(comps)
 
 
@@ -554,7 +556,10 @@ def _flatfield_compact_chamber(
             acc += zb / np.power((xx - rb * math.cos(phi)) ** 2 + (yy - rb * math.sin(phi)) ** 2 + zb * zb, 1.5)
         c0 = 4.0 * zb / math.pow(rb * rb + zb * zb, 1.5)
 
-    gain = np.clip(c0 / np.maximum(acc, 1.0e-12), 0.45, 2.30)
+    if view_name.startswith("BSE_"):
+        gain = np.clip(c0 / np.maximum(acc, 1.0e-12), 0.72, 1.42)
+    else:
+        gain = np.clip(c0 / np.maximum(acc, 1.0e-12), 0.45, 2.30)
     return np.asarray(raw_lo, dtype=np.float64) * gain
 
 
@@ -650,7 +655,7 @@ def _build_depth_aware_guide(
     if cached is not None:
         z_surf, z_eff_surf, float_surf, spec_slices = cached
     else:
-        z_surf = np.full((ny, nx), -240.0, dtype=np.float64)
+        z_surf = np.full((ny, nx), -1.0e9, dtype=np.float64)
         z_eff_surf = np.zeros((ny, nx), dtype=np.float64)
         float_surf = np.zeros((ny, nx), dtype=np.float64)
         spec_slices = []
@@ -697,6 +702,18 @@ def _build_depth_aware_guide(
                     sub_z[higher] = z_hi_m[higher]
                     z_eff_surf[iy0:iy1, ix0:ix1][higher] = zeff
                     float_surf[iy0:iy1, ix0:ix1][higher] = is_fl
+        z_surf = np.where(z_surf < -1.0e8, 0.0, z_surf)
+        # Second pass after true topmost z_surf/z_eff_surf are known: propagate floating potential to blind HAR hole plugs
+        for iy0, iy1, ix0, ix1, _z_lo_v, z_hi_v, mask_v, _zeff, is_fl, _wt_s in spec_slices:
+            if is_fl <= 0.5:
+                continue
+            gap = z_surf[iy0:iy1, ix0:ix1] - z_hi_v
+            valid_blind = (gap > 1.0e-4) & (gap <= 32.0) & (z_eff_surf[iy0:iy1, ix0:ix1] < 15.0)
+            if mask_v is not None:
+                valid_blind = valid_blind & mask_v
+            if np.any(valid_blind):
+                sub_fl = float_surf[iy0:iy1, ix0:ix1]
+                float_surf[iy0:iy1, ix0:ix1] = np.where(valid_blind, np.maximum(sub_fl, 0.90), sub_fl)
         if len(_GUIDE_SLICE_CACHE) >= 6:
             _GUIDE_SLICE_CACHE.clear()
         _GUIDE_SLICE_CACHE[cache_key] = (z_surf, z_eff_surf, float_surf, spec_slices)
@@ -717,9 +734,12 @@ def _build_depth_aware_guide(
     # Surface (<=6 nm) stays 100% razor-sharp (sigma=0 nm), while buried vias (~35 nm -> 6.6 nm)
     # and deep MEOL/RMG bars (~60-110 nm -> 11.5-16.5 nm) diffuse smoothly instead of forming sharp mosaic boxes!
     slab_sigmas_nm = (0.0, 2.4, 6.6, 11.5, 16.5)
+    edges = (0.0, 6.0, 26.0, 56.0, 92.0, 1.0e9)
     z_bins = np.zeros((5, ny, nx), dtype=np.float64)
     fl_bins = np.zeros((5, ny, nx), dtype=np.float64)
     w_bins = np.zeros((5, ny, nx), dtype=np.float64)
+    z_deep_num = np.zeros((ny, nx), dtype=np.float64)
+    z_deep_den = np.zeros((ny, nx), dtype=np.float64)
 
     for iy0, iy1, ix0, ix1, z_lo_v, z_hi_v, mask_v, zeff, is_fl, wt_scale in spec_slices:
         sub_s = z_surf[iy0:iy1, ix0:ix1]
@@ -730,28 +750,29 @@ def _build_depth_aware_guide(
                 continue
             d_bot = np.maximum(d_top, sub_s - z_lo_v)
             wt = wt_scale * decay_nm * (np.exp(-d_top / decay_nm) - np.exp(-d_bot / decay_nm))
-            d_eff = 0.5 * (float(np.median(d_top)) + min(float(np.median(d_bot)), float(np.median(d_top)) + 2.0 * decay_nm))
         else:
             d_bot = np.maximum(d_top, sub_s - z_lo_v)
             wt = np.where(mask_v, wt_scale * decay_nm * (np.exp(-d_top / decay_nm) - np.exp(-d_bot / decay_nm)), 0.0)
             if not np.any(wt > 1.0e-9):
                 continue
-            d_eff = float(np.median(d_top[mask_v])) + 0.35 * min(12.0, decay_nm)
 
-        if d_eff <= 6.0:
-            b_idx = 0
-        elif d_eff <= 26.0:
-            b_idx = 1
-        elif d_eff <= 56.0:
-            b_idx = 2
-        elif d_eff <= 92.0:
-            b_idx = 3
-        else:
-            b_idx = 4
+        if is_bse and energy_eV >= 4200.0:
+            w_deep = np.where(d_top >= 20.0, wt, 0.0)
+            if np.any(w_deep > 1.0e-9):
+                z_deep_num[iy0:iy1, ix0:ix1] += zeff * w_deep
+                z_deep_den[iy0:iy1, ix0:ix1] += w_deep
 
-        z_bins[b_idx, iy0:iy1, ix0:ix1] += zeff * wt
-        fl_bins[b_idx, iy0:iy1, ix0:ix1] += is_fl * wt
-        w_bins[b_idx, iy0:iy1, ix0:ix1] += wt
+        d_eff_px = 0.5 * (d_top + np.minimum(d_bot, d_top + 2.0 * decay_nm))
+        for b_idx in range(5):
+            in_b = (d_eff_px > edges[b_idx]) if b_idx > 0 else (d_eff_px >= 0.0)
+            if b_idx < 4:
+                in_b = in_b & (d_eff_px <= edges[b_idx + 1])
+            if not np.any(in_b):
+                continue
+            wt_b = np.where(in_b, wt, 0.0)
+            z_bins[b_idx, iy0:iy1, ix0:ix1] += zeff * wt_b
+            fl_bins[b_idx, iy0:iy1, ix0:ix1] += is_fl * wt_b
+            w_bins[b_idx, iy0:iy1, ix0:ix1] += wt_b
 
     z_weighted = np.zeros((ny, nx), dtype=np.float64)
     fl_weighted = np.zeros((ny, nx), dtype=np.float64)
@@ -765,6 +786,14 @@ def _build_depth_aware_guide(
         w_norm += _blur2d_separable(w_bins[b_idx], sig_px)
 
     z_eff_depth = z_weighted / w_norm
+    if is_bse and energy_eV >= 4200.0 and np.any(z_deep_den > 1.0e-4):
+        sig_deep_px = 6.6 / px_step
+        zd_n = _blur2d_separable(z_deep_num, sig_deep_px)
+        zd_d = _blur2d_separable(z_deep_den, sig_deep_px)
+        zd_eff = zd_n / np.maximum(zd_d, 1.0e-6)
+        deep_boost = np.where(zd_d > 1.0e-4, 0.085 * np.maximum(0.0, zd_eff - 14.0), 0.0)
+    else:
+        deep_boost = 0.0
     fl_eff = _blur2d_separable(np.maximum(float_surf, fl_weighted / w_norm), 0.75)
 
     gx_phys = np.gradient(z_surf, dx_step, axis=1)
@@ -772,7 +801,7 @@ def _build_depth_aware_guide(
 
     g0 = z_surf / 4.2
     g1 = z_eff_surf / 2.4
-    g2 = z_eff_depth / 2.2
+    g2 = z_eff_depth / 2.2 + deep_boost
     g3 = np.arcsinh(gx_phys * 2.5) * 1.15
     g4 = np.arcsinh(gy_phys * 2.5) * 1.15
     g5 = np.hypot(g3, g4) * 1.15
@@ -789,19 +818,23 @@ def _upsample_clean_sem_view(
     sigma_xy: float = 8.0,
     sigma_guide: float = 0.70,
     psf_sigma_px: float = 0.64,
+    skip_mad_clamp: bool = False,
 ) -> np.ndarray:
     """Speckle-free Winsorized Joint Bilateral Variance Stabilization + Log-Sum-Exp Kopf Upsampling + Probe PSF."""
     arr = np.asarray(raw_lo, dtype=np.float64).copy()
     ny_l, nx_l = arr.shape
 
-    # 1. Local 3x3 MAD outlier clamp (removes single-pixel Poisson hot-spots completely)
-    padded = np.pad(arr, 1, mode="edge")
-    neigh = np.stack([padded[dy : dy + ny_l, dx : dx + nx_l] for dy in range(3) for dx in range(3)], axis=0)
-    med = np.median(neigh, axis=0)
-    mad = np.median(np.abs(neigh - med), axis=0) + 1.0e-6
-    second_max = np.partition(neigh, -2, axis=0)[-2]
-    hi_cap = np.maximum(med + 2.8 * 1.4826 * mad, second_max * 1.15)
-    arr = np.clip(arr, med - 2.8 * 1.4826 * mad, hi_cap)
+    # 1. Local 3x3 MAD outlier clamp (removes single-pixel PMT hot-spots; bypassed on low-count integer BSE grids)
+    if not skip_mad_clamp:
+        padded = np.pad(arr, 1, mode="edge")
+        neigh = np.stack([padded[dy : dy + ny_l, dx : dx + nx_l] for dy in range(3) for dx in range(3)], axis=0)
+        med = np.median(neigh, axis=0)
+        mad = np.median(np.abs(neigh - med), axis=0) + 1.0e-6
+        second_max = np.partition(neigh, -2, axis=0)[-2]
+        pos_vals = arr[arr > 1.0e-9]
+        nz_floor = (0.65 * float(np.percentile(pos_vals, 65.0))) if pos_vals.size > 0 else 0.0
+        hi_cap = np.maximum(np.maximum(med + 2.8 * 1.4826 * mad, second_max * 1.15), nz_floor)
+        arr = np.clip(arr, med - 2.8 * 1.4826 * mad, hi_cap)
 
     # 2. Wide-support iso-guide Joint Bilateral Variance Stabilization (0% raw spike re-injection!)
     acc = np.zeros_like(arr)
@@ -854,19 +887,20 @@ def _upsample_clean_sem_view(
         hi = sum(k1d[i] * pad_y[i : i + ny_h, :] for i in range(len(k1d)))
 
     # 5. Smooth macro-acceptance flat-fielding (physical ~135 nm scale removes 1/R^2 chamber vignette without beating periodic rails)
-    px_hi_nm = max(1.0, FOV_NM / float(ny_h))
-    ff_sig = max(30.0, 135.0 / px_hi_nm)
-    ff_rad = min(ny_h - 1, int(round(2.0 * ff_sig)))
-    kf = np.exp(-0.5 * (np.arange(-ff_rad, ff_rad + 1) / ff_sig) ** 2)
-    kf /= kf.sum()
-    px_f = np.pad(hi, ((0, 0), (ff_rad, ff_rad)), mode="reflect")
-    tx_f = sum(kf[i] * px_f[:, i : i + nx_h] for i in range(len(kf)))
-    py_f = np.pad(tx_f, ((ff_rad, ff_rad), (0, 0)), mode="reflect")
-    bg_f = sum(kf[i] * py_f[i : i + ny_h, :] for i in range(len(kf)))
-    ref_f = float(np.percentile(bg_f, 68.0))
-    if ref_f > 1.0e-9:
-        env_f = np.maximum(bg_f, 0.30 * ref_f) / ref_f
-        hi = hi / np.power(env_f, 0.62)
+    if not skip_mad_clamp:
+        px_hi_nm = max(1.0, FOV_NM / float(ny_h))
+        ff_sig = max(30.0, 135.0 / px_hi_nm)
+        ff_rad = min(ny_h - 1, int(round(2.0 * ff_sig)))
+        kf = np.exp(-0.5 * (np.arange(-ff_rad, ff_rad + 1) / ff_sig) ** 2)
+        kf /= kf.sum()
+        px_f = np.pad(hi, ((0, 0), (ff_rad, ff_rad)), mode="reflect")
+        tx_f = sum(kf[i] * px_f[:, i : i + nx_h] for i in range(len(kf)))
+        py_f = np.pad(tx_f, ((ff_rad, ff_rad), (0, 0)), mode="reflect")
+        bg_f = sum(kf[i] * py_f[i : i + ny_h, :] for i in range(len(kf)))
+        ref_f = float(np.percentile(bg_f, 68.0))
+        if ref_f > 1.0e-9:
+            env_f = np.maximum(bg_f, 0.30 * ref_f) / ref_f
+            hi = hi / np.power(env_f, 0.62)
     return hi
 
 
@@ -977,7 +1011,7 @@ def _build_case_config(case_key: str) -> dict[str, Any]:
             "beam_z_nm": 220.0,
             "default_cond_idx": 0,
             "conditions": [
-                {"id": "pvc_ext_550v", "label": "550 V 預充電 + 抽取場 EBI PVC", "energy_eV": 550.0, "current_pA": 2.8, "dwell_ns": 80.0, "is_pvc": True, "acc_mode": "PRECHARGE_EXTRACTOR", "mode_badge": "HAR EBI PVC", "extractor_V_nm": -0.028, "desc": "預充電 + 強抽取電場：導通孔底部接地矽化物維持明亮，4 顆未蝕穿盲孔 (Under-Etched) 因殘留氧化層呈現暗黑斷路對比"},
+                {"id": "pvc_ext_550v", "label": "550 V 預充電 + 抽取場 EBI PVC", "energy_eV": 550.0, "current_pA": 4.6, "dwell_ns": 85.0, "is_pvc": True, "acc_mode": "PRECHARGE_EXTRACTOR", "mode_badge": "HAR EBI PVC", "extractor_V_nm": -0.028, "desc": "預充電 + 強抽取電場：導通孔底部接地矽化物維持明亮，4 顆未蝕穿盲孔 (Under-Etched) 因殘留氧化層呈現暗黑斷路對比"},
                 {"id": "lv_noext_600v", "label": "600 V 無抽取場標準表面 SE", "energy_eV": 600.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "No-Extractor", "extractor_V_nm": 0.0, "desc": "關閉抽取場：孔底低能二次電子受深寬比遮蔽難以逸出，主要顯示頂部 Si3N4 硬遮罩孔口邊緣與雙孔合併缺陷"},
                 {"id": "mv_2000v", "label": "2.0 kV 孔壁錐度與縮頸 CD 檢視", "energy_eV": 2000.0, "current_pA": 2.2, "dwell_ns": 68.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Rim & Taper", "extractor_V_nm": 0.0, "desc": "2.0 kV 中能檢視：量測 25 顆接觸孔頂部／中段孔徑均勻度、雙孔橋接 (Merged Hole) 與縮頸孔 (Pinched CD)"},
                 {"id": "hv_5500v", "label": "5.5 kV 穿透孔底矽化物墊 BSE", "energy_eV": 5500.0, "current_pA": 1.6, "dwell_ns": 55.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Bottom Pad BSE", "extractor_V_nm": 0.0, "desc": "5.5 kV 高能背散射穿透 130 nm 氧化層，直接驗證全部 25 顆底部高原子序矽化物接觸墊對準狀態"},
@@ -1020,7 +1054,7 @@ def _build_case_config(case_key: str) -> dict[str, Any]:
                 {"id": "pvc_900v", "label": "900 V 預充電 PVC 電壓對比", "energy_eV": 900.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": True, "acc_mode": "FLOOD_PRECHARGE", "mode_badge": "PVC + Bridge", "extractor_V_nm": -0.012, "desc": "900 V 預充電 PVC：無埋孔鬼影！清晰標示 x=-46 nm 整條斷孔浮接銅線、x=+138 nm 斷線浮接孤島，以及中央 EUV 微橋接短路"},
                 {"id": "lv_gnd_900v", "label": "900 V 未預充電純表面形貌 SE", "energy_eV": 900.0, "current_pA": 2.6, "dwell_ns": 75.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Pure Topo SE", "extractor_V_nm": 0.0, "desc": "無預充電 900 V 表面 SE (R_KO(Cu)≈9 nm)：浮接線與接地線亮度一致，純粹反映 2.4 nm CMP 銅線邊緣、微橋接與側壁缺口"},
                 {"id": "mv_2400v", "label": "2.4 kV Cu / Low-k 材料 Z 對比", "energy_eV": 2400.0, "current_pA": 2.2, "dwell_ns": 68.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Cu/Low-k Z", "extractor_V_nm": 0.0, "desc": "2.4 kV 材料原子序對比：強化 Cu (Z=29) 導線與 SiO2 Low-k 介電質線寬對比，尚未穿透至深部埋藏導通孔"},
-                {"id": "hv_6000v", "label": "6.0 kV 高能穿透埋藏 Cu Via BSE", "energy_eV": 6000.0, "current_pA": 1.6, "dwell_ns": 55.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Buried-Via HV", "extractor_V_nm": 0.0, "desc": "6.0 kV Elluminator 穿透模式 (R_KO≈190 nm)：透視 34 nm 銅溝槽直接照出下方交錯排列的埋藏 Cu Via，並證實 x=-46 nm 缺孔開路"},
+                {"id": "hv_4500v", "label": "4.5 kV 高能穿透埋藏 Cu Via BSE", "energy_eV": 4500.0, "current_pA": 4.2, "dwell_ns": 78.0, "is_pvc": False, "acc_mode": "OFF", "mode_badge": "Buried-Via HV", "extractor_V_nm": 0.0, "desc": "4.5 kV Elluminator 穿透模式 (R_KO(Cu)≈121 nm)：透視 34 nm 銅溝槽直接照出下方 19 顆交錯排列的埋藏 Cu Via，無底板穿透假影並證實 x=-46 nm 缺孔開路"},
             ],
             "point_energy_eV": 3200.0,
             "review_energy_eV": 4500.0,
@@ -1269,8 +1303,10 @@ def _extract_pvc_barrier_map_V(
             v_bar = np.clip(smap[np.ix_(iy, ix)] * 0.35, -2.5, 4.0)
 
     # Steady-state open-circuit floating conductor & blind under-etched hole positive pre-charge barrier
-    z_top = np.full((ny, nx), -240.0, dtype=np.float64)
+    z_top = np.full((ny, nx), -1.0e9, dtype=np.float64)
+    z_eff_top = np.zeros((ny, nx), dtype=np.float64)
     fl_map = np.zeros((ny, nx), dtype=np.float64)
+    fl_slices: list[tuple[int, int, int, int, Any, np.ndarray | None]] = []
     for node in geo.get_all_nodes():
         vol = node.volume
         mat = vol.medium.material
@@ -1292,58 +1328,163 @@ def _extract_pvc_barrier_map_V(
             or "open" in v_low
             or "isolated" in v_low
         )
+        zeff = float(mat.Z_eff)
         sub_z = z_top[iy0:iy1, ix0:ix1]
         if isinstance(vol.shape, Box):
             z_hi = float(bmax[2])
             higher = z_hi >= (sub_z - 1.0e-4)
             if np.any(higher):
                 sub_z[higher] = z_hi
+                z_eff_top[iy0:iy1, ix0:ix1][higher] = zeff
                 fl_map[iy0:iy1, ix0:ix1][higher] = 1.0 if is_fl else 0.0
-            elif is_fl:
-                # Subsurface isolated pad at bottom of blind under-etched HAR contact hole
-                fl_map[iy0:iy1, ix0:ix1] = np.maximum(fl_map[iy0:iy1, ix0:ix1], 0.85)
+            if is_fl:
+                fl_slices.append((iy0, iy1, ix0, ix1, z_hi, None))
         else:
             _, z_hi_m, mask_m = _rasterize_mesh_node_z(node, xs, ys, ix0, ix1, iy0, iy1)
             higher = mask_m & (z_hi_m >= (sub_z - 1.0e-4))
             if np.any(higher):
                 sub_z[higher] = z_hi_m[higher]
+                z_eff_top[iy0:iy1, ix0:ix1][higher] = zeff
                 fl_map[iy0:iy1, ix0:ix1][higher] = 1.0 if is_fl else 0.0
-            elif is_fl and np.any(mask_m):
-                fl_map[iy0:iy1, ix0:ix1][mask_m] = np.maximum(fl_map[iy0:iy1, ix0:ix1][mask_m], 0.85)
+            if is_fl and np.any(mask_m):
+                fl_slices.append((iy0, iy1, ix0, ix1, z_hi_m, mask_m))
+
+    z_top = np.where(z_top < -1.0e8, 0.0, z_top)
+    # Second pass: subsurface blind-hole floating pads only within 32 nm beneath low-Z dielectric plugs
+    for iy0, iy1, ix0, ix1, z_hi_v, mask_m in fl_slices:
+        gap = z_top[iy0:iy1, ix0:ix1] - z_hi_v
+        valid_blind = (gap > 1.0e-4) & (gap <= 32.0) & (z_eff_top[iy0:iy1, ix0:ix1] < 15.0)
+        if mask_m is not None:
+            valid_blind = valid_blind & mask_m
+        if np.any(valid_blind):
+            sub_fl = fl_map[iy0:iy1, ix0:ix1]
+            fl_map[iy0:iy1, ix0:ix1] = np.where(valid_blind, np.maximum(sub_fl, 0.90), sub_fl)
 
     ext_relief_V = max(0.0, -float(extractor_V_nm) * 45.0)
-    v_steady = fl_map * max(3.6, 5.8 - 0.5 * ext_relief_V)
+    v_steady = fl_map * max(9.5, 12.5 - 0.35 * ext_relief_V)
     return np.maximum(0.0, v_bar + v_steady)
+
+
+def _vacuum_collection_gain_eV(
+    x_emit_nm: float,
+    y_emit_nm: float,
+    z_emit_nm: float,
+    entry_pos_nm: np.ndarray,
+    *,
+    r_ch_nm: float,
+    wd_nm: float,
+    etd_bias_V: float = 220.0,
+    extractor_V_nm: float = 0.0,
+) -> float:
+    """Exact conservative electrostatic gain Phi(r_hit) - Phi(r_emit) from DetectorEField + ExtractorField."""
+    etd_r = min(0.22 * r_ch_nm, min(0.085 * r_ch_nm, 0.18 * wd_nm) * 3.2)
+    r0_etd = 0.72 * etd_r
+    cx, cy, cz = 0.68 * r_ch_nm, 0.0, 0.50 * wd_nm
+    lam = 1.15 * r_ch_nm
+
+    def _phi_etd(px: float, py: float, pz: float) -> float:
+        r = math.sqrt((px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2)
+        if r <= r0_etd:
+            return float(etd_bias_V)
+        return float(etd_bias_V) * (r0_etd / r) * math.exp(-(r - r0_etd) / lam)
+
+    e_ext = max(0.0, -float(extractor_V_nm))
+    z0 = max(-150.0, min(float(wd_nm), float(z_emit_nm)))
+    z1 = max(-150.0, min(float(wd_nm), float(entry_pos_nm[2])))
+    phi_emit = _phi_etd(float(x_emit_nm), float(y_emit_nm), float(z_emit_nm)) + e_ext * z0
+    phi_hit = _phi_etd(float(entry_pos_nm[0]), float(entry_pos_nm[1]), float(entry_pos_nm[2])) + e_ext * z1
+    return max(0.0, phi_hit - phi_emit)
+
+
+def _shift_inlens_hits_to_specimen_energy(
+    hits: list[DetectorSimHit],
+    xs: np.ndarray,
+    ys: np.ndarray,
+    z_surf: np.ndarray,
+    *,
+    r_ch_nm: float,
+    wd_nm: float,
+    etd_bias_V: float = 220.0,
+    extractor_V_nm: float = 0.0,
+) -> list[DetectorSimHit]:
+    """Convert InLens (detector_id=1) entry energy back to specimen-emission energy for energy-filter digitization."""
+    ny, nx = z_surf.shape
+    out_hits: list[DetectorSimHit] = []
+    for h in hits:
+        if int(h.detector_id) != 1:
+            out_hits.append(h)
+            continue
+        ix = max(0, min(nx - 1, int(h.pixel_ix)))
+        iy = max(0, min(ny - 1, int(h.pixel_iy)))
+        delta_vac = _vacuum_collection_gain_eV(
+            float(xs[ix]),
+            float(ys[iy]),
+            float(z_surf[iy, ix]),
+            h.entry_pos_nm,
+            r_ch_nm=r_ch_nm,
+            wd_nm=wd_nm,
+            etd_bias_V=etd_bias_V,
+            extractor_V_nm=extractor_V_nm,
+        )
+        e_new = max(0.25, float(h.entry_energy_eV) - delta_vac)
+        out_hits.append(replace(h, entry_energy_eV=e_new, deposited_energy_eV=min(float(h.deposited_energy_eV), e_new)))
+    return out_hits
 
 
 def _apply_pvc_potential_barrier_to_hits(
     hits: list[DetectorSimHit],
     v_barrier_V: np.ndarray,
+    *,
+    xs: np.ndarray | None = None,
+    ys: np.ndarray | None = None,
+    z_surf: np.ndarray | None = None,
+    r_ch_nm: float = 1525.0,
+    wd_nm: float = 280.0,
+    etd_bias_V: float = 220.0,
+    extractor_V_nm: float = 0.0,
+    extractor_gain_eV: float = 0.0,
 ) -> list[DetectorSimHit]:
-    """Filter & energy-shift genuine MC secondary electron hits through local surface potential barrier e*V_barrier."""
+    """Filter & energy-shift genuine MC hits using exact vacuum potential recovery + specimen surface barrier."""
     ny, nx = v_barrier_V.shape
     out_hits: list[DetectorSimHit] = []
+    use_exact = xs is not None and ys is not None and z_surf is not None
     for h in hits:
         ix, iy = int(h.pixel_ix), int(h.pixel_iy)
         if not (0 <= ix < nx and 0 <= iy < ny):
             continue
         vb = float(v_barrier_V[iy, ix])
-        if vb <= 0.05 or float(h.entry_energy_eV) > 65.0 and int(h.detector_id) == 2:
-            out_hits.append(h)
-            continue
-        # For InLens (id=1) or low-energy SEs on ETD (id=0), apply surface barrier recapture
         e_ent = float(h.entry_energy_eV)
-        if int(h.detector_id) == 0 and e_ent > 50.0:
-            # Subtract ETD collector bias gain (~180-220 eV) to estimate initial vacuum emission energy
-            e_emit_est = max(1.2, (e_ent % 35.0) if e_ent > 120.0 else e_ent * 0.15)
-            if e_emit_est <= vb:
-                continue
-            out_hits.append(h)
-        elif e_ent <= vb:
-            continue
+        det_id = int(h.detector_id)
+        if use_exact:
+            assert xs is not None and ys is not None and z_surf is not None
+            delta_vac = _vacuum_collection_gain_eV(
+                float(xs[ix]),
+                float(ys[iy]),
+                float(z_surf[iy, ix]),
+                h.entry_pos_nm,
+                r_ch_nm=r_ch_nm,
+                wd_nm=wd_nm,
+                etd_bias_V=etd_bias_V,
+                extractor_V_nm=extractor_V_nm,
+            )
         else:
-            e_new = max(0.5, e_ent - vb)
-            out_hits.append(replace(h, entry_energy_eV=e_new, deposited_energy_eV=min(float(h.deposited_energy_eV), e_new)))
+            delta_vac = (216.0 if det_id == 0 and e_ent > 120.0 else 0.0) + extractor_gain_eV
+
+        e_emit = max(0.15, e_ent - delta_vac)
+        if vb <= 0.05 or (det_id == 2 and e_emit > 65.0):
+            if det_id == 1 and use_exact:
+                e_spec = max(0.25, e_emit)
+                out_hits.append(
+                    replace(h, entry_energy_eV=e_spec, deposited_energy_eV=min(float(h.deposited_energy_eV), e_spec))
+                )
+            else:
+                out_hits.append(h)
+            continue
+
+        if e_emit <= vb:
+            continue
+        e_new = max(0.3, e_emit - vb) if det_id == 1 else max(0.5, e_ent - vb)
+        out_hits.append(replace(h, entry_energy_eV=e_new, deposited_energy_eV=min(float(h.deposited_energy_eV), e_new)))
     return out_hits
 
 
@@ -1434,6 +1575,7 @@ def _run_multi_condition_2d_sem(
         is_sram_m0 = "06_sram" in cfg["id"]
         is_sram_meol = "05_sram" in cfg["id"]
         use_compact_mc = "har" in cfg["id"]
+        is_beol_hv = ("04_beol" in cfg["id"]) and (e_eV >= 4000.0)
         if is_sram_m0:
             # Nyquist-safe MC grid for 42 nm M0 pitch & 18.4 nm Tube vias (14.2 nm/px LV = 3.0x oversampled -> zero Moire!)
             mc_n = 38 if e_eV <= 1500.0 else (28 if e_eV >= 8500.0 else 32)
@@ -1443,18 +1585,31 @@ def _run_multi_condition_2d_sem(
         elif "cdsem" in cfg["id"]:
             mc_n = 38 if e_eV <= 1500.0 else 30
         elif use_compact_mc:
-            mc_n = 30 if e_eV <= 1500.0 else 26
+            mc_n = 31
+        elif is_beol_hv:
+            mc_n = 35
         else:
             mc_n = 34 if e_eV <= 1500.0 else 30
-        if high_res:
-            mc_n = min(hi_n, int(round(mc_n * 1.45)))
+        if high_res and not (use_compact_mc or is_beol_hv):
+            mc_n = min(hi_n, int(round(mc_n * 1.15)))
         mc_px = FOV_NM / mc_n
         xs_lo = -0.5 * FOV_NM + (np.arange(mc_n, dtype=np.float64) + 0.5) * mc_px
         ys_lo = -0.5 * FOV_NM + (np.arange(mc_n, dtype=np.float64) + 0.5) * mc_px
 
-        base_cur = min(float(cond["current_pA"]), 2.2 if e_eV <= 1500.0 else (1.45 if e_eV >= 8500.0 else 1.70))
+        if high_res:
+            if use_compact_mc and is_pvc:
+                base_cur = 9.0
+                eff_dwell = 95.0
+            elif is_beol_hv or (use_compact_mc and e_eV >= 4500.0):
+                base_cur = 6.2
+                eff_dwell = 85.0
+            else:
+                base_cur = min(max(float(cond["current_pA"]) * 1.65, 3.6), 4.8)
+                eff_dwell = min(max(float(cond["dwell_ns"]), 68.0), 85.0)
+        else:
+            base_cur = min(float(cond["current_pA"]), 2.2 if e_eV <= 1500.0 else (1.45 if e_eV >= 8500.0 else 1.70))
+            eff_dwell = min(float(cond["dwell_ns"]), 62.0 if e_eV <= 1500.0 else (48.0 if e_eV >= 8500.0 else 54.0))
         eff_cur = max(0.1, base_cur * max(0.1, float(dose_scale)))
-        eff_dwell = min(float(cond["dwell_ns"]), 62.0 if e_eV <= 1500.0 else (48.0 if e_eV >= 8500.0 else 54.0))
         scan_lo = ScanConfig(
             nx=mc_n,
             ny=mc_n,
@@ -1523,28 +1678,59 @@ def _run_multi_condition_2d_sem(
             digis_m, extra_m = pipe_c.run_digi(merged_hits, dets, scan_lo, seed=cfg["seed"] + 88 + c_idx)
             base_sem_channels = pipe_c.run_reco(digis_m, scan_lo, extra_channels=extra_m).channels
 
+        g_lo_se = _build_depth_aware_guide(geo, xs_lo, ys_lo, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc)
+        g_hi_se = _build_depth_aware_guide(geo, xs_hi, ys_hi, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc)
+        g_lo_bse = _build_depth_aware_guide(geo, xs_lo, ys_lo, energy_eV=e_eV, is_bse=True, is_pvc=False)
+        g_hi_bse = _build_depth_aware_guide(geo, xs_hi, ys_hi, energy_eV=e_eV, is_bse=True, is_pvc=False)
+        z_surf_lo = g_lo_se[:, :, 0] * 4.2
+        if is_sram_m0:
+            g_lo_se[:, :, 3:5] *= 0.25
+            g_hi_se[:, :, 3:5] *= 0.25
+        if ("04_beol" in cfg["id"]) and e_eV >= 2800.0:
+            g_lo_bse[:, :, [0, 1, 3, 4, 5]] *= 0.06
+            g_hi_bse[:, :, [0, 1, 3, 4, 5]] *= 0.06
+
         active_hits = list(merged_hits)
         if is_pvc:
             v_bar_lo = _extract_pvc_barrier_map_V(
                 geo, charging_solver, xs_lo, ys_lo, extractor_V_nm=float(cond["extractor_V_nm"])
             )
-            active_hits = _apply_pvc_potential_barrier_to_hits(active_hits, v_bar_lo)
+            ext_gain_eV = max(0.0, -float(cond["extractor_V_nm"]) * float(cfg["wd_nm"]))
+            active_hits = _apply_pvc_potential_barrier_to_hits(
+                active_hits,
+                v_bar_lo,
+                xs=xs_lo,
+                ys=ys_lo,
+                z_surf=z_surf_lo,
+                r_ch_nm=cfg["r_ch_nm"],
+                wd_nm=cfg["wd_nm"],
+                etd_bias_V=220.0,
+                extractor_V_nm=float(cond["extractor_V_nm"]),
+                extractor_gain_eV=ext_gain_eV,
+            )
             rng_d = np.random.default_rng(cfg["seed"] + 91 + c_idx)
             inlens_pvc = np.asarray(dets[0].digitize(active_hits, scan_lo, rng=rng_d).filtered_voltage_V, dtype=np.float64)
             etd_pvc = np.asarray(dets[1].digitize(active_hits, scan_lo, rng=rng_d).filtered_voltage_V, dtype=np.float64)
+            efilter_hits = active_hits
         else:
             inlens_pvc = np.asarray(base_sem_channels["InLens"], dtype=np.float64)
             etd_pvc = np.asarray(base_sem_channels["ETD"], dtype=np.float64)
+            efilter_hits = (
+                _shift_inlens_hits_to_specimen_energy(
+                    active_hits,
+                    xs_lo,
+                    ys_lo,
+                    z_surf_lo,
+                    r_ch_nm=cfg["r_ch_nm"],
+                    wd_nm=cfg["wd_nm"],
+                    etd_bias_V=220.0,
+                    extractor_V_nm=float(cond["extractor_V_nm"]),
+                )
+                if abs(float(cond["extractor_V_nm"])) > 1.0e-6
+                else active_hits
+            )
 
-        efilter_lo = _digitize_inlens_energy_filters(active_hits, scan_lo)
-
-        g_lo_se = _build_depth_aware_guide(geo, xs_lo, ys_lo, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc)
-        g_hi_se = _build_depth_aware_guide(geo, xs_hi, ys_hi, energy_eV=e_eV, is_bse=False, is_pvc=is_pvc)
-        g_lo_bse = _build_depth_aware_guide(geo, xs_lo, ys_lo, energy_eV=e_eV, is_bse=True, is_pvc=False)
-        g_hi_bse = _build_depth_aware_guide(geo, xs_hi, ys_hi, energy_eV=e_eV, is_bse=True, is_pvc=False)
-        if is_sram_m0:
-            g_lo_se[:, :, 3:5] *= 0.25
-            g_hi_se[:, :, 3:5] *= 0.25
+        efilter_lo = _digitize_inlens_energy_filters(efilter_hits, scan_lo)
 
         raw_lo_map: dict[str, np.ndarray] = {
             "InLens": inlens_pvc,
@@ -1576,6 +1762,7 @@ def _run_multi_condition_2d_sem(
                 sigma_xy=6.8,
                 sigma_guide=0.95 if is_sram_m0 else 0.70,
                 psf_sigma_px=0.80 if is_sram_m0 else 0.64,
+                skip_mad_clamp=use_bse_guide,
             )
 
         s0 = hi_views.get("BSE_SEG_0", np.zeros((hi_n, hi_n)))

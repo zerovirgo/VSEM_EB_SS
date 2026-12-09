@@ -199,7 +199,23 @@ def _batch_nonlocal_iso_guide_homogenize(
     if (ny, nx) != guide_hi.shape[:2]:
         return dict(arr_dict)
 
-    ff_sig = max(22.0, 0.27 * float(ny))
+    ff_sig = max(38.0, 0.38 * float(ny))
+    is_dark_pvc_or_cavity = (
+        ((guide_hi[:, :, 6] > 0.5) | (guide_hi[:, :, 0] < -3.0))
+        if guide_hi.shape[-1] >= 7
+        else np.zeros((ny, nx), dtype=bool)
+    )
+    is_dielectric_trench_floor = (
+        (
+            (guide_hi[:, :, 0] < -3.0)
+            & (guide_hi[:, :, 0] > -18.0)
+            & (guide_hi[:, :, 1] < 8.0)
+            & (guide_hi[:, :, 5] < 0.85)
+        )
+        if guide_hi.shape[-1] >= 7
+        else np.zeros((ny, nx), dtype=bool)
+    )
+    has_trench_floor = int(np.sum(is_dielectric_trench_floor)) >= 25
     ff_stack = np.empty((ny, nx, len(keys)), dtype=np.float32)
     conf_stack = np.empty((ny, nx, len(keys)), dtype=np.float32)
     for k_i, k in enumerate(keys):
@@ -207,16 +223,31 @@ def _batch_nonlocal_iso_guide_homogenize(
         bg = _smooth_envelope(arr_raw, sigma=ff_sig)
         ref = max(1.0e-4, float(np.percentile(bg, 75.0)))
         env = np.maximum(bg, 0.28 * ref) / ref
-        ff_stack[:, :, k_i] = (arr_raw / np.power(env, ff_power)).astype(np.float32)
-        hit_conf = np.where(arr_raw > 0.04 * ref, 1.0, 0.004)
+        ff_cur = (arr_raw / np.power(env, ff_power)).astype(np.float32)
+        if has_trench_floor and not (k.startswith("BSE_") or k == "InLens_LLBSE50V"):
+            trench_cap = float(np.percentile(ff_cur[is_dielectric_trench_floor], 74.0))
+            ff_cur = np.where(is_dielectric_trench_floor, np.minimum(ff_cur, trench_cap), ff_cur)
+        ff_stack[:, :, k_i] = ff_cur
+        hit_conf = np.where(is_dark_pvc_or_cavity | (arr_raw > 0.03 * ref), 1.0, 0.25)
+        is_open_deep_har = (
+            ((guide_hi[:, :, 0] < -20.0) & (guide_hi[:, :, 6] < 0.5))
+            if guide_hi.shape[-1] >= 7
+            else np.zeros((ny, nx), dtype=bool)
+        )
+        hit_conf = np.where(is_open_deep_har & (arr_raw <= 0.04 * ref), 0.08, hit_conf)
+        is_bse_view = k.startswith("BSE_") or k == "InLens_LLBSE50V"
+        if is_bse_view:
+            hit_conf = np.ones((ny, nx), dtype=np.float64)
         conf_stack[:, :, k_i] = (np.power(np.clip(bg / ref, 0.02, 1.4), 2.2) * hit_conf).astype(np.float32)
 
     st = max(2, int(anchor_step))
-    off = st // 2
+    margin = max(2, int(round(0.04 * float(ny))))
+    if margin * 2 + st >= ny or margin * 2 + st >= nx:
+        margin = st // 2
     g32 = guide_hi.astype(np.float32)
-    g_anch = g32[off::st, off::st].reshape(-1, g32.shape[-1])
-    a_anch = ff_stack[off::st, off::st, :].reshape(-1, len(keys))
-    c_anch = conf_stack[off::st, off::st, :].reshape(-1, len(keys))
+    g_anch = g32[margin : ny - margin : st, margin : nx - margin : st].reshape(-1, g32.shape[-1])
+    a_anch = ff_stack[margin : ny - margin : st, margin : nx - margin : st, :].reshape(-1, len(keys))
+    c_anch = conf_stack[margin : ny - margin : st, margin : nx - margin : st, :].reshape(-1, len(keys))
     ac_anch = a_anch * c_anch
 
     g_flat = g32.reshape(-1, g32.shape[-1])
@@ -350,6 +381,27 @@ def _homogenize_case_conditions(case_key: str, case_data: dict[str, Any]) -> Non
                 b_n = normalize_lut(bse_coax, low_percentile=0.6, high_percentile=99.4, gamma=0.95, out_dtype=np.float32)
                 i_n = normalize_lut(clean_arrays["InLens"], low_percentile=0.6, high_percentile=99.4, gamma=1.0, out_dtype=np.float32)
                 clean_arrays["InLens"] = (0.38 * i_n + 0.62 * b_n).astype(np.float64)
+                if is_sram_m0 and "InLens_LLBSE50V" in clean_arrays:
+                    clean_arrays["InLens_LLBSE50V"] = (0.14 * i_n + 0.86 * b_n).astype(np.float64)
+        elif case_key == "beol" and e_eV >= 4000.0 and "InLens_LLBSE50V" in clean_arrays:
+            bse_quads = [clean_arrays[f"BSE_Sector_{q}"] for q in ("A", "B", "C", "D") if f"BSE_Sector_{q}" in clean_arrays]
+            if bse_quads:
+                b_qmean = np.mean(bse_quads, axis=0)
+                ll_lin = normalize_lut(
+                    clean_arrays["InLens_LLBSE50V"], low_percentile=0.8, high_percentile=99.8, gamma=1.0, out_dtype=np.float64
+                )
+                bq_lin = normalize_lut(
+                    b_qmean, low_percentile=0.8, high_percentile=99.8, gamma=1.0, out_dtype=np.float64
+                )
+                b_sub = np.power(np.clip(0.55 * ll_lin + 0.45 * bq_lin, 0.0, 1.0), 3.5)
+                clean_arrays["InLens_LLBSE50V"] = b_sub
+                edge_w = np.clip(0.06 + 0.94 * np.tanh(g_se[:, :, 5] * 1.15), 0.0, 1.0)
+                scale_b = 1.0 / max(1.0e-4, float(np.percentile(b_qmean, 98.0) - np.percentile(b_qmean, 2.0)))
+                for q in ("A", "B", "C", "D"):
+                    q_key = f"BSE_Sector_{q}"
+                    if q_key in clean_arrays:
+                        delta_q = (clean_arrays[q_key] - b_qmean) * scale_b * edge_w
+                        clean_arrays[q_key] = np.clip(b_sub + 0.42 * delta_q, 0.0, 1.0)
 
         for v_key, clean in clean_arrays.items():
             views[v_key] = _arr2d_to_b64_webp(clean, quality=webp_q)
@@ -723,17 +775,25 @@ def main() -> None:
     print(f"Saved CD-SEM Reference vs VSEM 3D comparison figure: {cdsem_cmp_png}", flush=True)
 
     build_g10e_viewer_html(out_html, cases=cases, default_tab="sim", default_sample_view=False, compress_cases=True)
-    if out_html.stat().st_size >= 5_950_000:
+    for q_try in (74, 64, 54, 46):
+        if out_html.stat().st_size < 5_850_000:
+            break
         for c_item in cases:
             for cond_item in c_item.get("conditions") or []:
                 v_map = cond_item.get("views") or {}
                 for vk, b64_u in list(v_map.items()):
                     if str(b64_u).startswith("data:image/"):
-                        v_map[vk] = _arr2d_to_b64_webp(_decode_b64_gray(b64_u), quality=74)
+                        u8_raw = np.clip(np.round(_decode_b64_gray(b64_u) * 255.0), 0, 255).astype(np.uint8)
+                        buf_r = io.BytesIO()
+                        Image.fromarray(u8_raw, mode="L").save(buf_r, format="WEBP", quality=q_try, method=4)
+                        v_map[vk] = "data:image/webp;base64," + base64.b64encode(buf_r.getvalue()).decode("ascii")
             chs_map = c_item.get("channels") or {}
             for ck, b64_c in list(chs_map.items()):
                 if str(b64_c).startswith("data:image/"):
-                    chs_map[ck] = _arr2d_to_b64_webp(_decode_b64_gray(b64_c), quality=74)
+                    u8_raw = np.clip(np.round(_decode_b64_gray(b64_c) * 255.0), 0, 255).astype(np.uint8)
+                    buf_r = io.BytesIO()
+                    Image.fromarray(u8_raw, mode="L").save(buf_r, format="WEBP", quality=q_try, method=4)
+                    chs_map[ck] = "data:image/webp;base64," + base64.b64encode(buf_r.getvalue()).decode("ascii")
         build_g10e_viewer_html(out_html, cases=cases, default_tab="sim", default_sample_view=False, compress_cases=True)
     if args.extra_html is not None:
         args.extra_html.parent.mkdir(parents=True, exist_ok=True)
