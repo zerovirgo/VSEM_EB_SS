@@ -29,7 +29,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scripts.run_g10e_wide_case_worker import (  # noqa: E402
     FOV_NM,
     HI_N,
-    HI_PX_NM,
     WideBEOL11LineSpecimen,
     WideFEOLHAR5x5Specimen,
     WideFinFET11FinSpecimen,
@@ -563,20 +562,39 @@ def _save_cdsem_reference_comparison_figure(cases: list[dict[str, Any]], out_png
     fig, axes = plt.subplots(len(cd_cases), 4, figsize=(17.2, 4.35 * len(cd_cases)), dpi=145)
     if len(cd_cases) == 1:
         axes = np.expand_dims(axes, axis=0)
-    xs_nm = np.linspace(-270.0, 270.0, HI_N)
 
     for row_i, c in enumerate(cd_cases):
         rf = c["reference_comparison"]
         lay = _decode_b64_gray(rf["layout_b64"])
         ref = _decode_b64_gray(rf["ref_sem_b64"])
         sim = _decode_b64_gray(c["conditions"][0]["views"]["InLens"])
+        ny_s, nx_s = sim.shape
+        px_s_nm = FOV_NM / float(ny_s)
+        xs_nm = np.linspace(-270.0, 270.0, nx_s)
+        if ref.shape != sim.shape:
+            ref = (
+                np.asarray(
+                    Image.fromarray(np.clip(ref * 255.0, 0, 255).astype(np.uint8), mode="L").resize(
+                        (nx_s, ny_s), Image.Resampling.LANCZOS
+                    ),
+                    dtype=np.float64,
+                )
+                / 255.0
+            )
+        if lay.shape != sim.shape:
+            lay = (
+                np.asarray(
+                    Image.fromarray(np.clip(lay * 255.0, 0, 255).astype(np.uint8), mode="L").resize(
+                        (nx_s, ny_s), Image.Resampling.NEAREST
+                    ),
+                    dtype=np.float64,
+                )
+                / 255.0
+            )
         sim_u8 = normalize_lut(sim, low_percentile=0.5, high_percentile=99.5, gamma=0.95, out_dtype=np.uint8)
         ref_u8 = normalize_lut(ref, low_percentile=0.5, high_percentile=99.5, gamma=1.0, out_dtype=np.uint8)
 
         is_feol = "feol" in c["id"]
-        # Row/Col slice for 1D CD-SEM line-profile comparison:
-        # FEOL: horizontal cut at y = +62.6 nm (row = int((270 - 62.6)/3.375) = 61) crossing H-bar, V-bar, H-bar, V-bar
-        # BEOL: vertical cut at x = 0.0 nm (col = 80) crossing all 5 full-depth long trenches & 4 ARDE RIE-lagged short trenches!
         ax0, ax1, ax2, ax3 = axes[row_i]
         ax0.imshow(lay, cmap="gray", origin="upper", extent=[-270, 270, -270, 270])
         ax0.set_title(f"{'Case 7 FEOL' if is_feol else 'Case 8 BEOL'} · ① Manhattan Design Layout", fontsize=9.2)
@@ -588,22 +606,22 @@ def _save_cdsem_reference_comparison_figure(cases: list[dict[str, Any]], out_png
         ax2.set_title(f"③ VSEM Non-Ideal 3D MC Sim ({rf.get('match_badge', '')})", fontsize=9.0)
 
         if is_feol:
-            r_idx = int(round((270.0 - 62.6) / HI_PX_NM))
+            r_idx = int(round((270.0 - 62.6) / px_s_nm))
             for a in (ax1, ax2):
                 a.axhline(62.6, color="#39d2c0", lw=1.1, ls="--")
-            prof_ref = ref_u8[r_idx - 1 : r_idx + 2, :].mean(axis=0) / 255.0
-            prof_sim = sim_u8[r_idx - 1 : r_idx + 2, :].mean(axis=0) / 255.0
+            prof_ref = ref_u8[max(0, r_idx - 1) : min(ny_s, r_idx + 2), :].mean(axis=0) / 255.0
+            prof_sim = sim_u8[max(0, r_idx - 1) : min(ny_s, r_idx + 2), :].mean(axis=0) / 255.0
             ax3.plot(xs_nm, prof_ref, color="#f0b24a", lw=1.6, label="Published Wafer SEM")
             ax3.plot(xs_nm, prof_sim, color="#39d2c0", lw=1.5, ls="--", label="VSEM 3D Non-Ideal Sim")
             ax3.set_xlabel("X Position (nm) along y = +62.6 nm", fontsize=8.5)
             ax3.set_title("④ 1D CD-SEM Line-Scan Profile (y = +62.6 nm)", fontsize=9.2)
         else:
-            c_idx = HI_N // 2
+            c_idx = nx_s // 2
             for a in (ax1, ax2):
                 a.axvline(0.0, color="#39d2c0", lw=1.1, ls="--")
-            ys_desc_nm = np.linspace(270.0, -270.0, HI_N)
-            prof_ref = ref_u8[:, c_idx - 2 : c_idx + 2].mean(axis=1) / 255.0
-            prof_sim = sim_u8[:, c_idx - 2 : c_idx + 2].mean(axis=1) / 255.0
+            ys_desc_nm = np.linspace(270.0, -270.0, ny_s)
+            prof_ref = ref_u8[:, max(0, c_idx - 2) : min(nx_s, c_idx + 2)].mean(axis=1) / 255.0
+            prof_sim = sim_u8[:, max(0, c_idx - 2) : min(nx_s, c_idx + 2)].mean(axis=1) / 255.0
             ax3.plot(ys_desc_nm, prof_ref, color="#f0b24a", lw=1.6, label="Hitachi Wafer CD-SEM")
             ax3.plot(ys_desc_nm, prof_sim, color="#39d2c0", lw=1.5, ls="--", label="VSEM 3D ARDE+LER Sim")
             ax3.set_xlabel("Y Position (nm) along x = 0.0 nm (5 Long + 4 ARDE Short)", fontsize=8.3)
@@ -705,6 +723,18 @@ def main() -> None:
     print(f"Saved CD-SEM Reference vs VSEM 3D comparison figure: {cdsem_cmp_png}", flush=True)
 
     build_g10e_viewer_html(out_html, cases=cases, default_tab="sim", default_sample_view=False, compress_cases=True)
+    if out_html.stat().st_size >= 5_950_000:
+        for c_item in cases:
+            for cond_item in c_item.get("conditions") or []:
+                v_map = cond_item.get("views") or {}
+                for vk, b64_u in list(v_map.items()):
+                    if str(b64_u).startswith("data:image/"):
+                        v_map[vk] = _arr2d_to_b64_webp(_decode_b64_gray(b64_u), quality=74)
+            chs_map = c_item.get("channels") or {}
+            for ck, b64_c in list(chs_map.items()):
+                if str(b64_c).startswith("data:image/"):
+                    chs_map[ck] = _arr2d_to_b64_webp(_decode_b64_gray(b64_c), quality=74)
+        build_g10e_viewer_html(out_html, cases=cases, default_tab="sim", default_sample_view=False, compress_cases=True)
     if args.extra_html is not None:
         args.extra_html.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(out_html, args.extra_html)

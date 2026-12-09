@@ -24,6 +24,7 @@ from scripts.run_literature_benchmarks import build_compact_chamber, make_sige25
 
 from vsem_eb_ss.beam.optics import BeamConfig  # noqa: E402
 from vsem_eb_ss.charging.voltage_contrast import ChargingSolver  # noqa: E402
+from vsem_eb_ss.core.backend import get_backend_info  # noqa: E402
 from vsem_eb_ss.core.schema import (  # noqa: E402
     BeamEvent,
     DetectorSimHit,
@@ -1335,6 +1336,8 @@ def _run_multi_condition_2d_sem(
 ) -> tuple[SEMImage, dict[str, np.ndarray], list[dict[str, Any]], Any, dict[str, Any]]:
     geo: GeoManager = cfg["geometry"]
     hi_n = int(cfg.get("hi_n", HI_N))
+    if high_res:
+        hi_n = max(hi_n, 224)
     hi_px = FOV_NM / float(hi_n)
     xs_hi = -0.5 * FOV_NM + (np.arange(hi_n, dtype=np.float64) + 0.5) * hi_px
     ys_hi = -0.5 * FOV_NM + (np.arange(hi_n, dtype=np.float64) + 0.5) * hi_px
@@ -1595,6 +1598,7 @@ def _run_multi_condition_2d_sem(
         dqe_by_channel={"InLens": 0.84, "ETD": 0.76, "BSE_A_plus_B": 0.88, "BSE_ALL_SUM": 0.90},
     )
     e_def = float(def_cond["energy_eV"])
+    b_info = get_backend_info(backend)
     recipe = {
         "energy_label": f"{e_def / 1000.0:.2f} kV" if e_def >= 1000.0 else f"{e_def:.0f} V",
         "current_pA": round(float(def_cond["current_pA"]) * 12.0, 1),
@@ -1602,6 +1606,11 @@ def _run_multi_condition_2d_sem(
         "frames": 16,
         "acc_mode": str(def_cond["acc_mode"]),
         "fov_label": "540 × 540 nm",
+        "active_backend": b_info.active_backend,
+        "device_name": b_info.device_name or "CPU",
+        "hi_n": hi_n,
+        "pixel_size_nm": round(hi_px, 3),
+        "high_res": bool(high_res),
     }
     return sem_hi, extra_hi_channels, serialized_conditions, charging_solver, recipe
 
