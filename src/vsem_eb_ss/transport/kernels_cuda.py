@@ -19,11 +19,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from numba import cuda, int32
+from numba import cuda, float64, int32
 
 from vsem_eb_ss.core.backend import is_cudasim_enabled
 from vsem_eb_ss.core.constants import (
     C_NM_NS,
+    E_OVER_ME_NM_NS2_PER_V_NM,
+    E_OVER_ME_RAD_NS_PER_T,
     GRYZINSKI_CONST_NM2_EV2,
     M_E_EV_C2,
     SE_ENERGY_CUTOFF_EV,
@@ -35,6 +37,11 @@ from vsem_eb_ss.transport.kernels_cpu import (
     ACTION_NONE,
     ACTION_VACUUM_FREE,
     BREM_MIN_ENERGY_EV,
+    EM_TYPE_DETECTOR_E,
+    EM_TYPE_EXTRACTOR,
+    EM_TYPE_IMMERSION_MAG,
+    EM_TYPE_RETARDING,
+    EM_TYPE_UNIFORM_MAG,
     FLAG_DETECTED,
     FLAG_ESCAPED,
     FLAG_REFLECTED,
@@ -1994,6 +2001,717 @@ def kernel_phase_c_scatter_cuda(
             edep_energy_eV[i] = energy_dep
 
 
+@cuda.jit(device=True)
+def _cuda_point_aabb_dist_sq(px, py, pz, bmin, bmax, node):
+    d2 = 0.0
+    bx0 = bmin[node, 0]
+    bx1 = bmax[node, 0]
+    if px < bx0:
+        t = bx0 - px
+        d2 += t * t
+    elif px > bx1:
+        t = px - bx1
+        d2 += t * t
+
+    by0 = bmin[node, 1]
+    by1 = bmax[node, 1]
+    if py < by0:
+        t = by0 - py
+        d2 += t * t
+    elif py > by1:
+        t = py - by1
+        d2 += t * t
+
+    bz0 = bmin[node, 2]
+    bz1 = bmax[node, 2]
+    if pz < bz0:
+        t = bz0 - pz
+        d2 += t * t
+    elif pz > bz1:
+        t = pz - bz1
+        d2 += t * t
+    return d2
+
+
+@cuda.jit(device=True)
+def _cuda_point_tri_dist_sq(px, py, pz, tri_v0, tri_v1, tri_v2, j):
+    ax = tri_v0[j, 0]
+    ay = tri_v0[j, 1]
+    az = tri_v0[j, 2]
+    bx = tri_v1[j, 0]
+    by = tri_v1[j, 1]
+    bz = tri_v1[j, 2]
+    cx = tri_v2[j, 0]
+    cy = tri_v2[j, 1]
+    cz = tri_v2[j, 2]
+
+    abx = bx - ax
+    aby = by - ay
+    abz = bz - az
+    acx = cx - ax
+    acy = cy - ay
+    acz = cz - az
+
+    apx = px - ax
+    apy = py - ay
+    apz = pz - az
+    d1 = abx * apx + aby * apy + abz * apz
+    d2 = acx * apx + acy * apy + acz * apz
+    if d1 <= 0.0 and d2 <= 0.0:
+        return apx * apx + apy * apy + apz * apz
+
+    bpx = px - bx
+    bpy = py - by
+    bpz = pz - bz
+    d3 = abx * bpx + aby * bpy + abz * bpz
+    d4 = acx * bpx + acy * bpy + acz * bpz
+    if d3 >= 0.0 and d4 <= d3:
+        return bpx * bpx + bpy * bpy + bpz * bpz
+
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        denom = d1 - d3
+        v = d1 / denom if denom > 1.0e-30 else 0.0
+        qx = ax + v * abx - px
+        qy = ay + v * aby - py
+        qz = az + v * abz - pz
+        return qx * qx + qy * qy + qz * qz
+
+    cpx = px - cx
+    cpy = py - cy
+    cpz = pz - cz
+    d5 = abx * cpx + aby * cpy + abz * cpz
+    d6 = acx * cpx + acy * cpy + acz * cpz
+    if d6 >= 0.0 and d5 <= d6:
+        return cpx * cpx + cpy * cpy + cpz * cpz
+
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        denom = d2 - d6
+        w = d2 / denom if denom > 1.0e-30 else 0.0
+        qx = ax + w * acx - px
+        qy = ay + w * acy - py
+        qz = az + w * acz - pz
+        return qx * qx + qy * qy + qz * qz
+
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        denom = (d4 - d3) + (d5 - d6)
+        w = (d4 - d3) / denom if denom > 1.0e-30 else 0.0
+        qx = bx + w * (cx - bx) - px
+        qy = by + w * (cy - by) - py
+        qz = bz + w * (cz - bz) - pz
+        return qx * qx + qy * qy + qz * qz
+
+    denom = va + vb + vc
+    if denom <= 1.0e-30:
+        return apx * apx + apy * apy + apz * apz
+    inv_d = 1.0 / denom
+    v = vb * inv_d
+    w = vc * inv_d
+    qx = ax + abx * v + acx * w - px
+    qy = ay + aby * v + acy * w - py
+    qz = az + abz * v + acz * w - pz
+    return qx * qx + qy * qy + qz * qz
+
+
+@cuda.jit(device=True)
+def _cuda_bvh_safety_distance(
+    px,
+    py,
+    pz,
+    tri_v0,
+    tri_v1,
+    tri_v2,
+    bvh_bbox_min,
+    bvh_bbox_max,
+    bvh_left,
+    bvh_right,
+    bvh_tri_start,
+    bvh_tri_count,
+):
+    if bvh_left.shape[0] == 0:
+        return 0.0
+    best_d2 = 1.0e60
+    stack_node = cuda.local.array(64, int32)
+    stack_d2 = cuda.local.array(64, float64)
+    stack_node[0] = 0
+    stack_d2[0] = _cuda_point_aabb_dist_sq(px, py, pz, bvh_bbox_min, bvh_bbox_max, 0)
+    sp = 1
+
+    while sp > 0:
+        sp -= 1
+        node = stack_node[sp]
+        nd2 = stack_d2[sp]
+        if nd2 >= best_d2:
+            continue
+        cnt = bvh_tri_count[node]
+        if cnt > 0:
+            start = bvh_tri_start[node]
+            for j in range(start, start + cnt):
+                d2 = _cuda_point_tri_dist_sq(px, py, pz, tri_v0, tri_v1, tri_v2, j)
+                if d2 < best_d2:
+                    best_d2 = d2
+        else:
+            l_idx = bvh_left[node]
+            r_idx = bvh_right[node]
+            dl = _cuda_point_aabb_dist_sq(px, py, pz, bvh_bbox_min, bvh_bbox_max, l_idx) if l_idx >= 0 else 1.0e60
+            dr = _cuda_point_aabb_dist_sq(px, py, pz, bvh_bbox_min, bvh_bbox_max, r_idx) if r_idx >= 0 else 1.0e60
+            if dl < dr:
+                if r_idx >= 0 and dr < best_d2 and sp < 64:
+                    stack_node[sp] = r_idx
+                    stack_d2[sp] = dr
+                    sp += 1
+                if l_idx >= 0 and dl < best_d2 and sp < 64:
+                    stack_node[sp] = l_idx
+                    stack_d2[sp] = dl
+                    sp += 1
+            else:
+                if l_idx >= 0 and dl < best_d2 and sp < 64:
+                    stack_node[sp] = l_idx
+                    stack_d2[sp] = dl
+                    sp += 1
+                if r_idx >= 0 and dr < best_d2 and sp < 64:
+                    stack_node[sp] = r_idx
+                    stack_d2[sp] = dr
+                    sp += 1
+
+    return math.sqrt(best_d2) if best_d2 < 1.0e59 else 0.0
+
+
+@cuda.jit(device=True)
+def _cuda_smooth_box_mask(coord, c_min, c_max, ew):
+    if ew <= 0.0:
+        return 1.0 if (coord >= c_min and coord <= c_max) else 0.0
+    inv_w = 1.0 / ew
+    low = 0.5 * (1.0 + math.tanh((coord - c_min) * inv_w))
+    high = 0.5 * (1.0 + math.tanh((c_max - coord) * inv_w))
+    return low * high
+
+
+@cuda.jit(device=True)
+def _cuda_smooth_radial_mask(r, r_max, ew):
+    if r_max >= 1.0e29:
+        return 1.0
+    if ew <= 0.0:
+        return 1.0 if r <= r_max else 0.0
+    return 0.5 * (1.0 + math.tanh((r_max - r) / ew))
+
+
+@cuda.jit(device=True)
+def _cuda_eval_fast_vacuum_em(px, py, pz, em_params):
+    ex = 0.0
+    ey = 0.0
+    ez = 0.0
+    bx = 0.0
+    by = 0.0
+    bz = 0.0
+    n_comp = em_params.shape[0]
+    for k in range(n_comp):
+        ctype = int(em_params[k, 0])
+        if ctype == EM_TYPE_EXTRACTOR:
+            dx = px - em_params[k, 7]
+            dy = py - em_params[k, 8]
+            r = math.sqrt(dx * dx + dy * dy)
+            mz = _cuda_smooth_box_mask(pz, em_params[k, 4], em_params[k, 5], em_params[k, 9])
+            mr = _cuda_smooth_radial_mask(r, em_params[k, 6], em_params[k, 9])
+            w = mz * mr
+            ex += em_params[k, 1] * w
+            ey += em_params[k, 2] * w
+            ez += em_params[k, 3] * w
+        elif ctype == EM_TYPE_RETARDING:
+            dx = px - em_params[k, 7]
+            dy = py - em_params[k, 8]
+            r = math.sqrt(dx * dx + dy * dy)
+            mz = _cuda_smooth_box_mask(pz, em_params[k, 4], em_params[k, 5], em_params[k, 9])
+            mr = _cuda_smooth_radial_mask(r, em_params[k, 6], em_params[k, 9])
+            ez += em_params[k, 1] * mz * mr
+        elif ctype == EM_TYPE_IMMERSION_MAG:
+            prof = int(em_params[k, 1])
+            b0 = em_params[k, 2]
+            a = em_params[k, 3]
+            x0 = em_params[k, 4]
+            y0 = em_params[k, 5]
+            z0 = em_params[k, 6]
+            if prof == 2:
+                bz_c = b0
+                dbz = 0.0
+            elif prof == 0:
+                zeta = (pz - z0) / a
+                den = 1.0 + zeta * zeta
+                bz_c = b0 / den
+                dbz = -2.0 * b0 * zeta / (a * den * den)
+            else:
+                zeta = (pz - z0) / a
+                bz_c = b0 * math.exp(-0.5 * zeta * zeta)
+                dbz = -(zeta / a) * bz_c
+            bx += -0.5 * (px - x0) * dbz
+            by += -0.5 * (py - y0) * dbz
+            bz += bz_c
+        elif ctype == EM_TYPE_UNIFORM_MAG:
+            bx += em_params[k, 1]
+            by += em_params[k, 2]
+            bz += em_params[k, 3]
+        elif ctype == EM_TYPE_DETECTOR_E:
+            bias = em_params[k, 5]
+            if bias != 0.0:
+                dx = px - em_params[k, 1]
+                dy = py - em_params[k, 2]
+                dz = pz - em_params[k, 3]
+                r = math.sqrt(dx * dx + dy * dy + dz * dz)
+                rad = em_params[k, 4]
+                rmax = em_params[k, 7]
+                if r > rad and r <= rmax:
+                    lam = em_params[k, 6]
+                    if lam < 1.0e29:
+                        mag = bias * (rad / (r * r)) * (1.0 + r / lam) * math.exp(-(r - rad) / lam)
+                    else:
+                        mag = bias * (rad / (r * r))
+                    inv_r = mag / r
+                    ex += inv_r * dx
+                    ey += inv_r * dy
+                    ez += inv_r * dz
+    return ex, ey, ez, bx, by, bz
+
+
+@cuda.jit
+def kernel_vacuum_lorentz_cuda(
+    n_active,
+    pos,
+    direction,
+    energy,
+    time_ns,
+    track_id,
+    event_id,
+    pixel_ix,
+    pixel_iy,
+    generation,
+    species_hint,
+    node_id,
+    medium_id,
+    origin_vol_id,
+    path_len,
+    alive,
+    flags,
+    bse_flag,
+    entered_specimen,
+    step_action,
+    vtx_valid,
+    vtx_track_id,
+    vtx_pos,
+    vtx_time_ns,
+    vtx_process,
+    vtx_vol_id,
+    vtx_dE,
+    hit_valid,
+    hit_event_id,
+    hit_track_id,
+    hit_det_id,
+    hit_seg_id,
+    hit_pos,
+    hit_dir,
+    hit_energy,
+    hit_tof_ns,
+    hit_pixel_ix,
+    hit_pixel_iy,
+    hit_species,
+    hit_origin_vol,
+    tri_v0,
+    tri_v1,
+    tri_v2,
+    tri_normal,
+    tri_node_id,
+    bvh_bbox_min,
+    bvh_bbox_max,
+    bvh_left,
+    bvh_right,
+    bvh_tri_start,
+    bvh_tri_count,
+    node_depth,
+    node_medium_id,
+    node_is_sensitive,
+    node_detector_id,
+    node_segment_id,
+    node_role,
+    node_bbox_min,
+    node_bbox_max,
+    world_bbox_min,
+    world_bbox_max,
+    epsil_nm,
+    mat_is_vacuum,
+    mat_fermi_eV,
+    mat_inner_potential_eV,
+    em_params,
+    vacuum_max_step_nm,
+):
+    inv_c2 = 1.0 / (C_NM_NS * C_NM_NS)
+    mc2 = M_E_EV_C2
+    alpha_E = -E_OVER_ME_NM_NS2_PER_V_NM
+    alpha_B = -E_OVER_ME_RAD_NS_PER_T
+    dt_min_ns = 1.0e-9
+    dt_max_ns = 1.0
+
+    idx = cuda.grid(1)
+    stride = cuda.gridsize(1)
+    for i in range(idx, n_active, stride):
+        if alive[i] == 0 or step_action[i] != ACTION_VACUUM_FREE:
+            continue
+        sp = species_hint[i]
+        if sp == SPECIES_XRAY_CHAR or sp == SPECIES_XRAY_BREM:
+            continue
+        m = medium_id[i]
+        if mat_is_vacuum[m] == 0:
+            continue
+
+        px = pos[i, 0]
+        py = pos[i, 1]
+        pz = pos[i, 2]
+        dx = direction[i, 0]
+        dy = direction[i, 1]
+        dz = direction[i, 2]
+        e_cur = energy[i]
+        e_eff = e_cur if e_cur > 1.0e-6 else 1.0e-6
+        t_cur = time_ns[i]
+        cur_node = node_id[i]
+
+        u_mag = C_NM_NS * math.sqrt(e_eff * (e_eff + 2.0 * mc2)) / mc2
+        ux = dx * u_mag
+        uy = dy * u_mag
+        uz = dz * u_mag
+        gamma = math.sqrt(1.0 + (u_mag * u_mag) * inv_c2)
+        vx = ux / gamma
+        vy = uy / gamma
+        vz = uz / gamma
+        v_mag = math.sqrt(vx * vx + vy * vy + vz * vz)
+
+        d_safe = _cuda_bvh_safety_distance(
+            px,
+            py,
+            pz,
+            tri_v0,
+            tri_v1,
+            tri_v2,
+            bvh_bbox_min,
+            bvh_bbox_max,
+            bvh_left,
+            bvh_right,
+            bvh_tri_start,
+            bvh_tri_count,
+        )
+        step_limit = d_safe if d_safe > 0.5 else 0.5
+        if vacuum_max_step_nm < step_limit:
+            step_limit = vacuum_max_step_nm
+
+        ex, ey, ez, bx, by, bz = _cuda_eval_fast_vacuum_em(px, py, pz, em_params)
+        e_mag = math.sqrt(ex * ex + ey * ey + ez * ez)
+        b_mag = math.sqrt(bx * bx + by * by + bz * bz)
+
+        dt = dt_max_ns
+        if v_mag > 1.0e-12 and step_limit > 0.0:
+            dt_sp = step_limit / v_mag
+            if dt_sp < dt:
+                dt = dt_sp
+        if b_mag > 0.0:
+            omega_c = abs(alpha_B) * b_mag / gamma
+            if omega_c > 0.0:
+                dt_b = 0.1 / omega_c
+                if dt_b < dt:
+                    dt = dt_b
+        if e_mag > 0.0:
+            a_e = abs(alpha_E) * e_mag / gamma
+            if a_e > 0.0:
+                if step_limit > 0.0:
+                    dt_ea = math.sqrt(2.0 * step_limit / a_e)
+                    if dt_ea < dt:
+                        dt = dt_ea
+                if v_mag > 1.0e-12:
+                    dt_ev = 0.05 * v_mag / a_e
+                    if dt_ev < dt:
+                        dt = dt_ev
+        if dt < dt_min_ns:
+            dt = dt_min_ns
+        elif dt > dt_max_ns:
+            dt = dt_max_ns
+
+        if e_cur < 2.0 and e_mag > 1.0e-12:
+            a_mag = E_OVER_ME_NM_NS2_PER_V_NM * e_mag
+            s_turn = step_limit if step_limit < 0.5 else 0.5
+            dt_turn = math.sqrt(2.0 * s_turn / a_mag)
+            if dt_turn > dt_max_ns:
+                dt_turn = dt_max_ns
+            if dt < dt_turn:
+                dt = dt_turn
+
+        half_dt = 0.5 * dt
+        xh = px + half_dt * vx
+        yh = py + half_dt * vy
+        zh = pz + half_dt * vz
+        ex_h, ey_h, ez_h, bx_h, by_h, bz_h = _cuda_eval_fast_vacuum_em(xh, yh, zh, em_params)
+
+        ekx = (half_dt * alpha_E) * ex_h
+        eky = (half_dt * alpha_E) * ey_h
+        ekz = (half_dt * alpha_E) * ez_h
+        umx = ux + ekx
+        umy = uy + eky
+        umz = uz + ekz
+
+        gamma_m = math.sqrt(1.0 + (umx * umx + umy * umy + umz * umz) * inv_c2)
+        b_fac = half_dt * alpha_B / gamma_m
+        tx_b = b_fac * bx_h
+        ty_b = b_fac * by_h
+        tz_b = b_fac * bz_h
+        t2 = tx_b * tx_b + ty_b * ty_b + tz_b * tz_b
+        s_fac = 2.0 / (1.0 + t2)
+        sx_b = s_fac * tx_b
+        sy_b = s_fac * ty_b
+        sz_b = s_fac * tz_b
+
+        upx = umx + (umy * tz_b - umz * ty_b)
+        upy = umy + (umz * tx_b - umx * tz_b)
+        upz = umz + (umx * ty_b - umy * tx_b)
+
+        unx = umx + (upy * sz_b - upz * sy_b) + ekx
+        uny = umy + (upz * sx_b - upx * sz_b) + eky
+        unz = umz + (upx * sy_b - upy * sx_b) + ekz
+
+        u2_c2 = (unx * unx + uny * uny + unz * unz) * inv_c2
+        gamma_n = math.sqrt(1.0 + u2_c2)
+        vnx = unx / gamma_n
+        vny = uny / gamma_n
+        vnz = unz / gamma_n
+        nx_p = xh + half_dt * vnx
+        ny_p = yh + half_dt * vny
+        nz_p = zh + half_dt * vnz
+        new_E = (u2_c2 / (1.0 + gamma_n)) * mc2
+
+        chx = nx_p - px
+        chy = ny_p - py
+        chz = nz_p - pz
+        ds = math.sqrt(chx * chx + chy * chy + chz * chz)
+        if ds <= 1.0e-12:
+            time_ns[i] = t_cur + dt
+            continue
+
+        cdx = chx / ds
+        cdy = chy / ds
+        cdz = chz / ds
+
+        dist, bnx, bny, bnz, next_node, next_med = _cuda_find_next_boundary(
+            px,
+            py,
+            pz,
+            cdx,
+            cdy,
+            cdz,
+            cur_node,
+            m,
+            ds,
+            epsil_nm,
+            tri_v0,
+            tri_v1,
+            tri_v2,
+            tri_normal,
+            tri_node_id,
+            bvh_bbox_min,
+            bvh_bbox_max,
+            bvh_left,
+            bvh_right,
+            bvh_tri_start,
+            bvh_tri_count,
+            node_depth,
+            node_medium_id,
+            node_bbox_min,
+            node_bbox_max,
+            world_bbox_min,
+            world_bbox_max,
+        )
+
+        if next_node != cur_node and dist < ds:
+            frac = dist / ds
+            t_hit = t_cur + dt * frac
+            hx = px + dist * cdx
+            hy = py + dist * cdy
+            hz = pz + dist * cdz
+            e_hit = e_cur + (new_E - e_cur) * frac
+            if e_hit < 0.0:
+                e_hit = 0.0
+            path_len[i] += dist
+            time_ns[i] = t_hit
+            pos[i, 0] = hx
+            pos[i, 1] = hy
+            pos[i, 2] = hz
+            direction[i, 0] = cdx
+            direction[i, 1] = cdy
+            direction[i, 2] = cdz
+            energy[i] = e_hit
+
+            if next_node < 0:
+                final_sp = _cuda_finalize_escaped(
+                    sp, generation[i], entered_specimen[i], bse_flag[i], e_hit
+                )
+                species_hint[i] = final_sp
+                alive[i] = 0
+                flags[i] = flags[i] | FLAG_ESCAPED
+                node_id[i] = -1
+                vtx_valid[i] = 1
+                vtx_track_id[i] = track_id[i]
+                vtx_pos[i, 0] = hx
+                vtx_pos[i, 1] = hy
+                vtx_pos[i, 2] = hz
+                vtx_time_ns[i] = t_hit
+                vtx_process[i] = PROC_BOUNDARY_CROSS
+                vtx_vol_id[i] = cur_node
+                vtx_dE[i] = 0.0
+            elif node_is_sensitive[next_node]:
+                final_sp = _cuda_finalize_escaped(
+                    sp, generation[i], entered_specimen[i], bse_flag[i], e_hit
+                )
+                species_hint[i] = final_sp
+                alive[i] = 0
+                flags[i] = flags[i] | FLAG_DETECTED | FLAG_ESCAPED
+                node_id[i] = next_node
+                medium_id[i] = next_med
+
+                hit_valid[i] = 1
+                hit_event_id[i] = event_id[i]
+                hit_track_id[i] = track_id[i]
+                hit_det_id[i] = node_detector_id[next_node]
+                hit_seg_id[i] = node_segment_id[next_node]
+                hit_pos[i, 0] = hx
+                hit_pos[i, 1] = hy
+                hit_pos[i, 2] = hz
+                hit_dir[i, 0] = cdx
+                hit_dir[i, 1] = cdy
+                hit_dir[i, 2] = cdz
+                hit_energy[i] = e_hit
+                hit_tof_ns[i] = t_hit if t_hit > 0.0 else 0.0
+                hit_pixel_ix[i] = pixel_ix[i]
+                hit_pixel_iy[i] = pixel_iy[i]
+                hit_species[i] = final_sp
+                hit_origin_vol[i] = origin_vol_id[i]
+
+                vtx_valid[i] = 1
+                vtx_track_id[i] = track_id[i]
+                vtx_pos[i, 0] = hx
+                vtx_pos[i, 1] = hy
+                vtx_pos[i, 2] = hz
+                vtx_time_ns[i] = t_hit
+                vtx_process[i] = PROC_DETECTOR_HIT
+                vtx_vol_id[i] = next_node
+                vtx_dE[i] = e_hit
+            else:
+                c_i = cdx * bnx + cdy * bny + cdz * bnz
+                if c_i < 0.0:
+                    bnx = -bnx
+                    bny = -bny
+                    bnz = -bnz
+                    c_i = -c_i
+                u0_b = mat_inner_potential_eV[next_med]
+                ef_b = mat_fermi_eV[next_med]
+                e_tot_a = e_hit if e_hit > 1.0e-9 else 1.0e-9
+                e_tot_b = e_tot_a + u0_b
+                if e_tot_b < 1.0e-9:
+                    e_tot_b = 1.0e-9
+                e_b = e_tot_b - ef_b
+                if e_b < 0.0:
+                    e_b = 0.0
+                scale_par = math.sqrt(e_tot_a / e_tot_b)
+                e_perp_after = e_tot_a * c_i * c_i + u0_b
+                if e_perp_after < 0.0:
+                    e_perp_after = 0.0
+                c_t = math.sqrt(e_perp_after / e_tot_b)
+                tx = scale_par * (cdx - c_i * bnx) + c_t * bnx
+                ty = scale_par * (cdy - c_i * bny) + c_t * bny
+                tz = scale_par * (cdz - c_i * bnz) + c_t * bnz
+                tnorm = math.sqrt(tx * tx + ty * ty + tz * tz)
+                if tnorm > 1.0e-15:
+                    tx /= tnorm
+                    ty /= tnorm
+                    tz /= tnorm
+                px_d = bnx if c_t < 0.1 else tx
+                py_d = bny if c_t < 0.1 else ty
+                pz_d = bnz if c_t < 0.1 else tz
+                pos[i, 0] = hx + epsil_nm * px_d
+                pos[i, 1] = hy + epsil_nm * py_d
+                pos[i, 2] = hz + epsil_nm * pz_d
+                direction[i, 0] = tx
+                direction[i, 1] = ty
+                direction[i, 2] = tz
+                energy[i] = e_b
+                node_id[i] = next_node
+                medium_id[i] = next_med
+                if node_role[next_node] == ROLE_SPECIMEN:
+                    entered_specimen[i] = 1
+                vtx_valid[i] = 1
+                vtx_track_id[i] = track_id[i]
+                vtx_pos[i, 0] = pos[i, 0]
+                vtx_pos[i, 1] = pos[i, 1]
+                vtx_pos[i, 2] = pos[i, 2]
+                vtx_time_ns[i] = t_hit
+                vtx_process[i] = PROC_BOUNDARY_CROSS
+                vtx_vol_id[i] = next_node
+                vtx_dE[i] = -(u0_b - ef_b)
+        else:
+            v_norm = math.sqrt(vnx * vnx + vny * vny + vnz * vnz)
+            if v_norm > 1.0e-12:
+                ndx = vnx / v_norm
+                ndy = vny / v_norm
+                ndz = vnz / v_norm
+            else:
+                ndx = dx
+                ndy = dy
+                ndz = dz
+            if dz * ndz < 0.0:
+                flags[i] = flags[i] | FLAG_REFLECTED
+            pos[i, 0] = nx_p
+            pos[i, 1] = ny_p
+            pos[i, 2] = nz_p
+            direction[i, 0] = ndx
+            direction[i, 1] = ndy
+            direction[i, 2] = ndz
+            energy[i] = new_E if new_E > 0.0 else 0.0
+            time_ns[i] = t_cur + dt
+            path_len[i] += ds
+
+            loc_node, loc_med = _cuda_locate_point(
+                nx_p,
+                ny_p,
+                nz_p,
+                tri_v0,
+                tri_v1,
+                tri_v2,
+                tri_node_id,
+                bvh_bbox_min,
+                bvh_bbox_max,
+                bvh_left,
+                bvh_right,
+                bvh_tri_start,
+                bvh_tri_count,
+                node_depth,
+                node_medium_id,
+                node_bbox_min,
+                node_bbox_max,
+                world_bbox_min,
+                world_bbox_max,
+            )
+            if loc_node < 0:
+                alive[i] = 0
+                flags[i] = flags[i] | FLAG_ESCAPED
+                node_id[i] = -1
+                vtx_valid[i] = 1
+                vtx_track_id[i] = track_id[i]
+                vtx_pos[i, 0] = nx_p
+                vtx_pos[i, 1] = ny_p
+                vtx_pos[i, 2] = nz_p
+                vtx_time_ns[i] = t_cur + dt
+                vtx_process[i] = PROC_BOUNDARY_CROSS
+                vtx_vol_id[i] = cur_node
+                vtx_dE[i] = 0.0
+            elif loc_node != cur_node:
+                node_id[i] = loc_node
+                medium_id[i] = loc_med
+
+
 # ---------------------------------------------------------------------------
 # CUDA / CUDASIM Wavefront Step Launcher
 # ---------------------------------------------------------------------------
@@ -2011,8 +2729,10 @@ def run_wavefront_step_cuda(
     enable_brem: bool = True,
     skip_vacuum_electrons: bool = False,
     threads_per_block: int = 128,
+    d_em_params: Any | None = None,
+    vacuum_lorentz_max_step_nm: float = 50.0,
 ) -> None:
-    """Launch Phases A -> B -> C on CUDA GPU or ``NUMBA_ENABLE_CUDASIM=1``."""
+    """Launch Phases A -> B -> C (and optional analytical Vacuum Lorentz) on CUDA/CUDASIM."""
     n = wf.n_active
     if n <= 0:
         return
@@ -2303,6 +3023,77 @@ def run_wavefront_step_cuda(
             1 if enable_xray else 0,
             1 if enable_brem else 0,
         )
+
+        if skip_vacuum_electrons and d_em_params is not None:
+            kernel_vacuum_lorentz_cuda[launch_blocks, launch_tpb](
+                n,
+                d_pos,
+                d_dir,
+                d_energy,
+                d_time_ns,
+                d_track_id,
+                d_event_id,
+                d_pixel_ix,
+                d_pixel_iy,
+                d_generation,
+                d_species_hint,
+                d_node_id,
+                d_medium_id,
+                d_origin_vol_id,
+                d_path_len,
+                d_alive,
+                d_flags,
+                d_bse_flag,
+                d_entered_specimen,
+                d_step_action,
+                d_vtx_valid,
+                d_vtx_track_id,
+                d_vtx_pos,
+                d_vtx_time_ns,
+                d_vtx_process,
+                d_vtx_vol_id,
+                d_vtx_dE,
+                d_hit_valid,
+                d_hit_event_id,
+                d_hit_track_id,
+                d_hit_det_id,
+                d_hit_seg_id,
+                d_hit_pos,
+                d_hit_dir,
+                d_hit_energy,
+                d_hit_tof_ns,
+                d_hit_pixel_ix,
+                d_hit_pixel_iy,
+                d_hit_species,
+                d_hit_origin_vol,
+                dev_geom.tri_v0,
+                dev_geom.tri_v1,
+                dev_geom.tri_v2,
+                dev_geom.tri_normal,
+                dev_geom.tri_node_id,
+                dev_geom.bvh_bbox_min,
+                dev_geom.bvh_bbox_max,
+                dev_geom.bvh_left,
+                dev_geom.bvh_right,
+                dev_geom.bvh_tri_start,
+                dev_geom.bvh_tri_count,
+                dev_geom.node_depth,
+                dev_geom.node_medium_id,
+                dev_geom.node_is_sensitive,
+                dev_geom.node_detector_id,
+                dev_geom.node_segment_id,
+                dev_geom.node_role,
+                dev_geom.node_bbox_min,
+                dev_geom.node_bbox_max,
+                dev_geom.world_bbox_min,
+                dev_geom.world_bbox_max,
+                dev_geom.epsil_nm,
+                dev_mats.mat_is_vacuum,
+                dev_mats.mat_fermi_eV,
+                dev_mats.mat_inner_potential_eV,
+                d_em_params,
+                float(vacuum_lorentz_max_step_nm),
+            )
 
     # Copy updated state & outputs back to host
     wf.pos[:] = d_pos.copy_to_host()

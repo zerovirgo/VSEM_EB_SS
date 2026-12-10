@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import math
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -43,15 +44,25 @@ from vsem_eb_ss.core.schema import (
 )
 from vsem_eb_ss.fields.em_fields import (
     CompositeEMField,
+    DetectorEField,
     EMFieldComponent,
     ExtractorField,
+    ImmersionMagneticField,
+    MagneticImmersionLens,
     RetardingField,
+    UniformElectricField,
+    UniformMagneticField,
 )
 from vsem_eb_ss.fields.lorentz import LorentzPusher
 from vsem_eb_ss.geometry.navigator import CompiledGeometry, Navigator
 from vsem_eb_ss.geometry.semiconductor import VolumeRole
 from vsem_eb_ss.geometry.volume import GeoManager
 from vsem_eb_ss.transport.kernels_cpu import (
+    EM_TYPE_DETECTOR_E,
+    EM_TYPE_EXTRACTOR,
+    EM_TYPE_IMMERSION_MAG,
+    EM_TYPE_RETARDING,
+    EM_TYPE_UNIFORM_MAG,
     FLAG_DETECTED,
     FLAG_ESCAPED,
     FLAG_REFLECTED,
@@ -66,6 +77,7 @@ from vsem_eb_ss.transport.kernels_cpu import (
     allocate_wavefront_buffers,
     compact_wavefront_step,
     compile_materials,
+    run_vacuum_lorentz_cpu,
     run_wavefront_step_cpu,
     splitmix64,
 )
@@ -468,21 +480,25 @@ class TransportEngine:
         self.record_vertices = bool(record_vertices)
         self.max_vertices_per_track = int(max_vertices_per_track)
 
-        # Cache compiled material tables keyed by (id(compiled), temperature_K)
-        self._materials_cache: dict[tuple[int, float, float], CompiledMaterials] = {}
+        # Cache compiled material tables keyed by (id(compiled), T, E_min) while verifying weakref identity
+        self._materials_cache: dict[
+            tuple[int, float, float],
+            tuple[weakref.ReferenceType[CompiledGeometry], CompiledMaterials],
+        ] = {}
 
     def _get_compiled_materials(
         self, compiled: CompiledGeometry, temperature_K: float
     ) -> CompiledMaterials:
         key = (id(compiled), round(float(temperature_K), 4), round(self.min_energy_eV, 4))
-        mats = self._materials_cache.get(key)
-        if mats is None:
-            mats = compile_materials(
-                compiled,
-                temperature_K=temperature_K,
-                min_energy_override_eV=self.min_energy_eV,
-            )
-            self._materials_cache[key] = mats
+        entry = self._materials_cache.get(key)
+        if entry is not None and entry[0]() is compiled:
+            return entry[1]
+        mats = compile_materials(
+            compiled,
+            temperature_K=temperature_K,
+            min_energy_override_eV=self.min_energy_eV,
+        )
+        self._materials_cache[key] = (weakref.ref(compiled), mats)
         return mats
 
     def _resolve_em_field(
@@ -594,14 +610,12 @@ class TransportEngine:
                 if e_mag > 1.0e-12:
                     # Time to traverse ~0.5 nm from rest under |E|: sqrt(2*ds / (e/m * |E|))
                     a_mag = 1.75882001076e11 * e_mag
-                    dt_turn = math.sqrt(2.0 * min(step_limit, 0.5) / a_mag)
+                    dt_turn = min(math.sqrt(2.0 * min(step_limit, 0.5) / a_mag), 0.25)
                     if dt_ns < dt_turn:
                         dt_ns = dt_turn
             new_pos, new_vel, new_E = pusher.step(
                 pos, vel, max(e_cur, 1.0e-6), composite_field, dt_ns=dt_ns, time_ns=t_cur
             )
-            if d_vec[2] * float(new_vel[2]) < 0.0:
-                wf.flags[i] |= FLAG_REFLECTED
 
             chord = new_pos - pos
             ds = float(np.linalg.norm(chord))
@@ -729,7 +743,7 @@ class TransportEngine:
                                 time_ns=t_hit,
                                 process_type=ProcessType.BOUNDARY_CROSS,
                                 volume_id=next_node,
-                                energy_loss_eV=-u0_b,
+                                energy_loss_eV=-(u0_b - ef_b),
                             )
                         )
                         next_vtx_id += 1
@@ -753,11 +767,104 @@ class TransportEngine:
                     wf.alive[i] = 0
                     wf.flags[i] |= FLAG_ESCAPED
                     wf.node_id[i] = -1
+                    if self.record_vertices and vtx_counts.get(tid, 0) < self.max_vertices_per_track:
+                        vtx_list.append(
+                            SimVertex(
+                                vertex_id=next_vtx_id,
+                                track_id=tid,
+                                pos_nm=new_pos.copy(),
+                                time_ns=t_cur + dt_ns,
+                                process_type=ProcessType.BOUNDARY_CROSS,
+                                volume_id=cur_node,
+                                energy_loss_eV=0.0,
+                            )
+                        )
+                        next_vtx_id += 1
+                        vtx_counts[tid] = vtx_counts.get(tid, 0) + 1
                 elif loc_node != cur_node:
                     wf.node_id[i] = loc_node
                     wf.medium_id[i] = loc_med
 
         return next_vtx_id, next_hit_id
+
+    @staticmethod
+    def _try_compile_fast_vacuum_em(
+        composite_field: CompositeEMField | None,
+        method: str,
+    ) -> np.ndarray | None:
+        """Pack supported analytical EM components into ``float64[K, 16]`` for CPU/CUDA kernels."""
+        if composite_field is None or method != "boris":
+            return None
+        rows: list[list[float]] = []
+        inf_cap = 1.0e30
+        for comp in composite_field.components:
+            if not getattr(comp, "enabled", True):
+                continue
+            row = [0.0] * 16
+            t_cls = type(comp)
+            if t_cls is ExtractorField:
+                e_vec = np.asarray(comp._E_vec, dtype=np.float64)
+                row[0] = float(EM_TYPE_EXTRACTOR)
+                row[1], row[2], row[3] = float(e_vec[0]), float(e_vec[1]), float(e_vec[2])
+                row[4] = float(comp.z_min_nm)
+                row[5] = float(comp.z_max_nm)
+                row[6] = float(comp.r_max_nm) if math.isfinite(comp.r_max_nm) else inf_cap
+                row[7], row[8] = float(comp.center_xy_nm[0]), float(comp.center_xy_nm[1])
+                row[9] = float(comp.edge_width_nm)
+            elif t_cls is UniformElectricField:
+                e_vec = np.asarray(comp.E_V_nm, dtype=np.float64)
+                row[0] = float(EM_TYPE_EXTRACTOR)
+                row[1], row[2], row[3] = float(e_vec[0]), float(e_vec[1]), float(e_vec[2])
+                row[4] = -inf_cap
+                row[5] = inf_cap
+                row[6] = inf_cap
+                row[7] = 0.0
+                row[8] = 0.0
+                row[9] = 0.0
+            elif t_cls is RetardingField:
+                row[0] = float(EM_TYPE_RETARDING)
+                row[1] = float(comp.E_z_V_nm)
+                row[4] = float(comp.z_min_nm)
+                row[5] = float(comp.z_max_nm)
+                row[6] = float(comp.r_max_nm) if math.isfinite(comp.r_max_nm) else inf_cap
+                row[7], row[8] = float(comp.center_xy_nm[0]), float(comp.center_xy_nm[1])
+                row[9] = float(comp.edge_width_nm)
+            elif t_cls in (MagneticImmersionLens, ImmersionMagneticField):
+                prof_map = {"glaser": 0.0, "gaussian": 1.0, "uniform": 2.0}
+                row[0] = float(EM_TYPE_IMMERSION_MAG)
+                row[1] = prof_map[comp.profile]
+                row[2] = float(comp.B0_T)
+                row[3] = float(comp.a_nm)
+                row[4], row[5], row[6] = float(comp.x0_nm), float(comp.y0_nm), float(comp.z0_nm)
+            elif t_cls is UniformMagneticField:
+                b_vec = np.asarray(comp.B_T, dtype=np.float64)
+                row[0] = float(EM_TYPE_UNIFORM_MAG)
+                row[1], row[2], row[3] = float(b_vec[0]), float(b_vec[1]), float(b_vec[2])
+            elif t_cls is DetectorEField:
+                row[0] = float(EM_TYPE_DETECTOR_E)
+                row[1], row[2], row[3] = (
+                    float(comp.center_nm[0]),
+                    float(comp.center_nm[1]),
+                    float(comp.center_nm[2]),
+                )
+                row[4] = float(comp.radius_nm)
+                row[5] = float(comp.bias_V)
+                row[6] = (
+                    float(comp.screening_length_nm)
+                    if math.isfinite(comp.screening_length_nm)
+                    else inf_cap
+                )
+                row[7] = (
+                    float(comp.max_range_nm)
+                    if math.isfinite(comp.max_range_nm)
+                    else inf_cap
+                )
+            else:
+                return None
+            rows.append(row)
+        if not rows:
+            return None
+        return np.ascontiguousarray(rows, dtype=np.float64)
 
     def run(
         self,
@@ -948,6 +1055,17 @@ class TransportEngine:
                     }
                 )
 
+            fast_em_params = (
+                self._try_compile_fast_vacuum_em(composite_field, self.vacuum_lorentz_method)
+                if use_vacuum_em
+                else None
+            )
+            d_em_params = None
+            if use_cuda and fast_em_params is not None:
+                from numba import cuda as _numba_cuda
+
+                d_em_params = _numba_cuda.to_device(fast_em_params)
+
             # Initialize wavefront for this chunk
             n_init = len(chunk)
             wf = allocate_wavefront_buffers(n_init)
@@ -1045,6 +1163,8 @@ class TransportEngine:
                         enable_xray=self.enable_xray,
                         enable_brem=self.enable_brem,
                         skip_vacuum_electrons=use_vacuum_em,
+                        d_em_params=d_em_params,
+                        vacuum_lorentz_max_step_nm=self.vacuum_max_step_nm,
                     )
                 else:
                     run_wavefront_step_cpu(
@@ -1058,9 +1178,17 @@ class TransportEngine:
                         enable_brem=self.enable_brem,
                         skip_vacuum_electrons=use_vacuum_em,
                     )
+                    if fast_em_params is not None:
+                        run_vacuum_lorentz_cpu(
+                            wf,
+                            compiled,
+                            mats,
+                            fast_em_params,
+                            vacuum_max_step_nm=self.vacuum_max_step_nm,
+                        )
 
-                # Advance deferred vacuum electrons with M3 LorentzPusher when EM field active
-                if use_vacuum_em:
+                # Advance deferred vacuum electrons on host only when grid/custom/rk45 EM field active
+                if use_vacuum_em and fast_em_params is None:
                     assert composite_field is not None and pusher is not None
                     next_vtx_id, next_hit_id = self._step_vacuum_lorentz(
                         wf,

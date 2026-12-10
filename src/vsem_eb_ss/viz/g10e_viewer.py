@@ -515,7 +515,14 @@ def _serialize_tracks(
             assert trk.traj_pos_nm is not None
             pts = decimate_trajectory(trk.traj_pos_nm, max_points=max_points_per_track)
             if z_clip_nm is not None:
-                pts = np.clip(pts, -z_clip_nm * 2.0, z_clip_nm)
+                pts = _clip_polyline_to_envelope(
+                    pts,
+                    env_xy=float(z_clip_nm) * 2.0,
+                    env_z_min=-float(z_clip_nm) * 2.0,
+                    env_z_max=float(z_clip_nm),
+                )
+                if pts.shape[0] < 2:
+                    continue
             polylines.append([round(float(x), 2) for x in pts.ravel()])
         out.append(
             {
@@ -728,17 +735,9 @@ def _clip_polyline_to_envelope(
 
     if len(out) >= 2:
         return np.vstack(out)
-    # Fallback for tracks originating completely outside the local sample envelope (e.g. pole-piece SE3)
-    clamped = np.column_stack(
-        [
-            np.clip(pts[:, 0], -env_xy, env_xy),
-            np.clip(pts[:, 1], -env_xy, env_xy),
-            np.clip(pts[:, 2], env_z_min, env_z_max),
-        ]
-    )
-    if float(np.linalg.norm(clamped[-1] - clamped[0])) <= 1.0e-3 and clamped.shape[0] >= 2:
-        clamped[-1, 2] = max(env_z_min, clamped[-1, 2] - 2.0)
-    return clamped
+    # Track lies completely outside the local sample envelope (e.g., pole-piece SE3):
+    # never squash onto box faces/ceiling!
+    return np.empty((0, 3), dtype=np.float64)
 
 
 def _kanaya_okayama_range_nm(
@@ -1606,8 +1605,16 @@ def _serialize_interaction_data(
         overall_iv["rz_cloud"] = scan_points[0]["interaction_volume"]["rz_cloud"]
 
     # 4. Genealogy-preserving, Point-#0 dense interaction-volume showcase & per-(point, detector) stratified selection
-    if len(valid_tracks) <= max_tracks:
-        selected_ids = [int(t.track_id) for t in valid_tracks]
+    clipped_by_tid: dict[int, np.ndarray] = {}
+    for tid, info in classified.items():
+        raw_pts = np.asarray(info["trk"].traj_pos_nm, dtype=np.float64)
+        clip_pts = _clip_polyline_to_envelope(raw_pts, env_xy, env_z_min, env_z_max)
+        if clip_pts.shape[0] >= 2:
+            clipped_by_tid[tid] = clip_pts
+
+    eligible_classified = {tid: info for tid, info in classified.items() if tid in clipped_by_tid}
+    if len(eligible_classified) <= max_tracks:
+        selected_ids = sorted(eligible_classified.keys())
     else:
         chosen_set: set[int] = set()
 
@@ -1615,9 +1622,9 @@ def _serialize_interaction_data(
             chain: list[int] = []
             cur = cand_tid
             guard = 0
-            while cur >= 0 and cur in classified and cur not in chosen_set and guard < 10:
+            while cur >= 0 and cur in eligible_classified and cur not in chosen_set and guard < 10:
                 chain.append(cur)
-                cur = int(classified[cur]["trk"].parent_track_id)
+                cur = int(eligible_classified[cur]["trk"].parent_track_id)
                 guard += 1
             for anc_id in reversed(chain):
                 if len(chosen_set) < limit or anc_id == cand_tid:
@@ -1625,7 +1632,7 @@ def _serialize_interaction_data(
 
         # Group detected tracks by (pt_id, detector_fate_group)
         det_buckets: dict[tuple[int, str], list[int]] = defaultdict(list)
-        for tid, info in classified.items():
+        for tid, info in eligible_classified.items():
             fg = str(info["fate_group"])
             if fg in DETECTOR_FATE_GROUPS:
                 det_buckets[(int(info["pt"]), fg)].append(tid)
@@ -1648,7 +1655,7 @@ def _serialize_interaction_data(
         if len(scan_points) >= 2 and max_tracks >= 400:
             pt0_target = min(max_tracks - 120, len(chosen_set) + int(round(max_tracks * 0.42)))
             pt0_groups: dict[str, list[int]] = defaultdict(list)
-            for tid, info in classified.items():
+            for tid, info in eligible_classified.items():
                 if int(info["pt"]) == 0 and tid not in chosen_set:
                     sp_k = str(info["sp"])
                     if sp_k in ("PE", "BSE"):
@@ -1696,7 +1703,7 @@ def _serialize_interaction_data(
 
         # Priority C: Round-robin per scan point across PE, escaped, polaron-trapped, and absorbed tracks
         buckets_by_pt: dict[int, list[tuple[int, int]]] = defaultdict(list)
-        for tid, info in classified.items():
+        for tid, info in eligible_classified.items():
             if tid not in chosen_set:
                 prio = (
                     0 if info["sp"] in ("PE", "BSE")
@@ -1747,11 +1754,9 @@ def _serialize_interaction_data(
 
     out_tracks: list[dict[str, Any]] = []
     for tid in selected_ids:
-        info = classified[tid]
+        info = eligible_classified[tid]
         trk: SimTrack = info["trk"]
-        assert trk.traj_pos_nm is not None
-        raw_pts = np.asarray(trk.traj_pos_nm, dtype=np.float64)
-        clipped_pts = _clip_polyline_to_envelope(raw_pts, env_xy, env_z_min, env_z_max)
+        clipped_pts = clipped_by_tid[tid]
         dec_pts = decimate_trajectory(clipped_pts, max_points=max_points_per_track)
 
         birth_pt = dec_pts[0]
