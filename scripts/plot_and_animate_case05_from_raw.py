@@ -165,17 +165,16 @@ def load_case05_raw_sources(raw_dir: Path) -> tuple[dict[str, Any], dict[str, An
     raw_dir = Path(raw_dir)
     h5_path = raw_dir / "case05_electron_lifehistory.h5"
     payload_gz = raw_dir / "case05_animation_payload.json.gz"
-    h5_bundle = load_lifehistory_raw_bundle(h5_path) if h5_path.exists() else None
 
     if payload_gz.exists():
         payload = json.loads(gzip.decompress(payload_gz.read_bytes()).decode("utf-8"))
-    elif h5_path.exists():
+        return payload, None
+    if h5_path.exists():
         payload = _rebuild_payload_from_h5(h5_path)
-    else:
-        raise FileNotFoundError(
-            f"Neither {payload_gz} nor {h5_path} found inside {raw_dir}."
-        )
-    return payload, h5_bundle
+        return payload, None
+    raise FileNotFoundError(
+        f"Neither {payload_gz} nor {h5_path} found inside {raw_dir}."
+    )
 
 
 def _draw_chamber_detectors_mpl(ax: plt.Axes, det_vols: list[dict[str, Any]]) -> None:
@@ -344,7 +343,12 @@ def render_4panel_trajectory_and_counting_audit(
     snaps = cond0.get("snapshots", {})
     snap_keys = sorted(int(k) for k in snaps.keys())
     if len(snap_keys) >= 4:
-        pick = [snap_keys[0], snap_keys[1], snap_keys[min(2, len(snap_keys) - 1)], snap_keys[-1]]
+        pick = [
+            snap_keys[0],
+            snap_keys[max(1, len(snap_keys) // 3)],
+            snap_keys[max(2, (2 * len(snap_keys)) // 3)],
+            snap_keys[-1],
+        ]
     elif snap_keys:
         pick = (snap_keys + [snap_keys[-1]] * 4)[:4]
     else:
@@ -366,8 +370,23 @@ def render_4panel_trajectory_and_counting_audit(
     # Panel D: Chronological Life-History Timeline (t_rel vs z & interface ticks)
     ax_d = fig.add_subplot(gs[1, 1], facecolor="#0d172a")
     rep_tracks: list[dict[str, Any]] = []
-    for target_fg in ("det_inlens", "det_bse_annular", "det_etd", "escaped_world"):
-        cand = next((t for t in tracks if t.get("fg") == target_fg and len(t.get("pts", [])) >= 4), None)
+    preferred_pairs = (
+        ("det_inlens", ("SE1", "SE2", "AUGER")),
+        ("det_bse_annular", ("BSE", "SE2")),
+        ("det_etd", ("SE3", "SE2", "SE1")),
+        ("escaped_world", ("BSE", "SE3", "AUGER")),
+    )
+    for target_fg, pref_sps in preferred_pairs:
+        cand = None
+        for sp_pref in pref_sps:
+            cand = next(
+                (t for t in tracks if t.get("fg") == target_fg and t.get("sp") == sp_pref and len(t.get("pts", [])) >= 4),
+                None,
+            )
+            if cand is not None:
+                break
+        if cand is None:
+            cand = next((t for t in tracks if t.get("fg") == target_fg and len(t.get("pts", [])) >= 4), None)
         if cand is not None:
             rep_tracks.append(cand)
     if not rep_tracks:

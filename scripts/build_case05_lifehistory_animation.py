@@ -8,6 +8,8 @@ render a self-contained single-file educational & scientific animation webpage.
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 from pathlib import Path
 from typing import Any
@@ -310,7 +312,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 
   <script>
-  const CASE05_RAW = __CASE05_ANIMATION_JSON__;
+  const CASE05_GZ_B64 = "__CASE05_ANIMATION_GZ_B64__";
+  (async () => {
+    const _bin = Uint8Array.from(atob(CASE05_GZ_B64), (c) => c.charCodeAt(0));
+    const _stream = new Blob([_bin]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const CASE05_RAW = JSON.parse(await new Response(_stream).text());
 
   const STAGES = [
     {
@@ -587,7 +593,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const p = pal();
     const cond = CASE05_RAW.conditions[state.condIdx];
     const st = STAGES[state.stageIdx];
-    const localT = (state.timeSec % 6.0) / 6.0;
+    const localT = Math.min(1.0, Math.max(0.0, (state.timeSec - state.stageIdx * 6.0) / 6.0));
 
     ctx.fillStyle = p.bg;
     ctx.fillRect(0, 0, W, H);
@@ -940,7 +946,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       for (let i = 0; i < outUint32.length; i++) outUint32[i] = finalArr[i];
       return { framesShown: cond.frames_completed, activeHits: [] };
     }
-    const u = (state.timeSec % 6.0) / 6.0; // 0..1 across Stage 7 replay
+    const u = Math.min(1.0, Math.max(0.0, (state.timeSec - state.stageIdx * 6.0) / 6.0)); // 0..1 across Stage 7 replay
     const snapKeys = Object.keys(cond.snapshots).map((k) => parseInt(k, 10)).sort((a, b) => a - b);
     const stream = cond.hit_stream_sample || [];
     outUint32.fill(0);
@@ -1311,6 +1317,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   initUI();
   requestAnimationFrame(loop);
+  })();
   </script>
 </body>
 </html>
@@ -1318,10 +1325,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 
 def render_case05_html(payload: dict[str, Any], out_html_path: Path) -> Path:
-    """Inject ``payload`` into the self-contained Case 05 interactive animation HTML."""
+    """Inject gzip+base64 ``payload`` into the self-contained Case 05 interactive animation HTML."""
     out_html_path = Path(out_html_path)
     out_html_path.parent.mkdir(parents=True, exist_ok=True)
-    compact_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    html_text = HTML_TEMPLATE.replace("__CASE05_ANIMATION_JSON__", compact_json)
+    compact_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    gz_b64 = base64.b64encode(gzip.compress(compact_bytes, compresslevel=6)).decode("ascii")
+    html_text = HTML_TEMPLATE.replace("__CASE05_ANIMATION_GZ_B64__", gz_b64)
     out_html_path.write_text(html_text, encoding="utf-8")
     return out_html_path
